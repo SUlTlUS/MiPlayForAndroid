@@ -25,6 +25,13 @@ sealed interface CastStatus {
         val supportsCaptureSwitch: Boolean = false,
         val operationError: String? = null,
         val lastRequestId: String? = null,
+        val startedAtElapsedMs: Long = 0L,
+        val protocolLabel: String = "MiPlay",
+        val codecLabel: String = "",
+        val mediaEncrypted: Boolean = false,
+        val bufferedMs: Int = 0,
+        val receiverLatencyMs: Int = 0,
+        val overruns: Long = 0L,
         override val sessionId: String? = null,
         override val revision: Long = 0L,
     ) : CastStatus

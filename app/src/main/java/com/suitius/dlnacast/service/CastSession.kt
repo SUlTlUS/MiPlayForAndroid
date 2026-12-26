@@ -1,9 +1,21 @@
 package com.suitius.dlnacast.service
 
+import com.suitius.dlnacast.audio.AudioChannelRoute
+
 interface CastSession : AutoCloseable {
     val bufferedMilliseconds: Int
     val overruns: Long
     val streamDetail: String
+    val diagnosticDetail: String
+        get() = streamDetail
+    val protocolLabel: String
+        get() = if (supportsPlaybackControl) "MiPlay" else "DLNA"
+    val codecLabel: String
+        get() = ""
+    val mediaEncrypted: Boolean
+        get() = false
+    val receiverLatencyMs: Int
+        get() = 0
     val failureMessage: String?
         get() = null
     val supportsPlaybackControl: Boolean
@@ -34,4 +46,5 @@ data class ReceiverControlState(
     val connectionState: String = ReceiverConnectionState.CONNECTED,
     val pendingVolume: Int? = null,
     val error: String? = null,
+    val channelRoute: AudioChannelRoute = AudioChannelRoute.Stereo,
 )

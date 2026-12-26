@@ -44,7 +44,6 @@ class MiPlayCastSession(
     private val onProjectionStopped: () -> Unit,
     matchingUid: Int? = null,
     private val channelRoutes: List<AudioChannelRoute> = List(renderers.size) { AudioChannelRoute.Stereo },
-    private val playbackDelayMicroseconds: Int = 1_000_000,
     rootCapture: Boolean = false,
     private val report: (String) -> Unit,
     private val onStateChanged: () -> Unit = {},
@@ -53,7 +52,6 @@ class MiPlayCastSession(
         require(renderers.isNotEmpty()) { "至少需要选择一台 MiPlay 音箱" }
         require(renderers.size <= MAX_RECEIVERS) { "MiPlay 音箱数量超过协议组上限" }
         require(channelRoutes.size == renderers.size) { "每台 MiPlay 音箱都必须有对应的声道路由" }
-        require(playbackDelayMicroseconds in 0..2_000_000) { "MiPlay 播放延迟超出 0 到 2000 ms" }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,10 +84,33 @@ class MiPlayCastSession(
     private var pcmJob: Job? = null
 
     override val bufferedMilliseconds: Int
-        get() = maxOf(
-            sourceFrames.bufferedMilliseconds,
-            aacPipelines.values.maxOfOrNull { it.buffer.bufferedMilliseconds } ?: 0,
-        )
+        get() {
+            val recommended = receivers.mapNotNull { it.cachedStats?.recommendedBufferMs }
+                .filter { it > 0 }
+                .maxOrNull()
+            return recommended ?: maxOf(
+                sourceFrames.bufferedMilliseconds,
+                aacPipelines.values.maxOfOrNull { it.buffer.bufferedMilliseconds } ?: 0,
+            )
+        }
+    override val protocolLabel: String get() = "MiPlay"
+    override val codecLabel: String
+        get() {
+            val stats = receivers.firstOrNull { it.connectionState == ReceiverConnectionState.CONNECTED }?.cachedStats
+                ?: receivers.firstNotNullOfOrNull { it.cachedStats }
+                ?: return ""
+            return when (stats.negotiatedEncodeType) {
+                MiPlayAudioEncodeType.Lpcm -> "LPCM"
+                MiPlayAudioEncodeType.AacEld -> "AAC-ELD"
+                else -> "AAC"
+            }
+        }
+    override val mediaEncrypted: Boolean
+        get() = receivers.any { it.cachedStats?.mediaEncrypted == true }
+    override val receiverLatencyMs: Int
+        get() = receivers.mapNotNull { it.cachedStats?.receiverLatencyMs }
+            .filter { it > 0 }
+            .maxOrNull() ?: 0
     override val overruns: Long get() = sourceFrames.overruns
     override val supportsPlaybackControl: Boolean get() = true
     override val supportsCaptureSwitch: Boolean get() = capture.supportsUidFilter
@@ -116,12 +137,38 @@ class MiPlayCastSession(
                     connectionState = receiver.connectionState,
                     pendingVolume = volume?.pendingVolume?.takeIf { connected },
                     error = receiver.error ?: volume?.error,
+                    channelRoute = receiver.channelRoute,
                 )
             }
         }
     override val failureMessage: String? get() = failure ?: capture.failureMessage
 
     override val streamDetail: String
+        get() {
+            val activeStats = receivers.firstOrNull { it.connectionState == ReceiverConnectionState.CONNECTED }?.cachedStats
+                ?: receivers.firstNotNullOfOrNull { it.cachedStats }
+            val parts = buildList {
+                if (receivers.size > 1) add("${receivers.size} 台音箱")
+                if (activeStats != null) {
+                    val codec = when (activeStats.negotiatedEncodeType) {
+                        MiPlayAudioEncodeType.Lpcm -> "LPCM"
+                        MiPlayAudioEncodeType.AacEld -> "AAC-ELD"
+                        else -> "AAC"
+                    }
+                    add(codec)
+                    if (activeStats.mediaEncrypted) add("加密")
+                    when {
+                        activeStats.receiverLatencyMs > 0 -> add("延迟 ${activeStats.receiverLatencyMs} ms")
+                        activeStats.recommendedBufferMs > 0 -> add("缓冲 ${activeStats.recommendedBufferMs} ms")
+                    }
+                } else {
+                    add(receivers.firstOrNull()?.receiverState ?: "已连接")
+                }
+            }
+            return parts.joinToString(" · ")
+        }
+
+    override val diagnosticDetail: String
         get() {
             var totalAu = 0L
             var totalRtp = 0L
@@ -155,9 +202,10 @@ class MiPlayCastSession(
     override suspend fun start() {
         check(!closed.get()) { "MiPlay session is closed" }
         check(MiPlayRustCore.isAvailable) {
-            "未能加载 Rust MiPlayCore 原生库（libmiplay_core.so / libmiplay_jni.so）"
+            "未能加载 Rust MiPlayCore 原生库（libmiplay_core.so / libmiplay_jni.so）" +
+                MiPlayRustCore.loadError?.let { "：$it" }.orEmpty()
         }
-        phaseReport("启动 Android 系统音频捕获与 Rust MiPlayCore 内核")
+        phaseReport("正在启动音频捕获…")
         capture.start()
 
         renderers.forEachIndexed { index, renderer ->
@@ -166,7 +214,7 @@ class MiPlayCastSession(
         coroutineScope {
             receivers.mapIndexed { index, receiver ->
                 async(Dispatchers.IO) {
-                    phaseReport("并行连接第 ${index + 1}/${renderers.size} 台音箱：${receiver.renderer.name}")
+                    phaseReport("正在连接 ${receiver.renderer.name}…")
                     receiver.start()
                 }
             }.awaitAll()
@@ -178,7 +226,7 @@ class MiPlayCastSession(
                 if (!closed.get()) markFailure("Rust PCM 供帧", it)
             }
         }
-        phaseReport("已通过 Rust MiPlayCore 开始向 ${receivers.size} 台音箱投送")
+        phaseReport("已连接 ${receivers.size} 台音箱")
     }
 
     override suspend fun pauseReceiver() {
@@ -187,6 +235,7 @@ class MiPlayCastSession(
             receivers.map { receiver ->
                 async(Dispatchers.IO) {
                     receiver.engine?.pause()
+                    Log.i(LOG_TAG, "pauseReceiver -> ${receiver.renderer.name}")
                     receiver.receiverState = "已暂停"
                 }
             }.awaitAll()
@@ -200,6 +249,7 @@ class MiPlayCastSession(
             receivers.map { receiver ->
                 async(Dispatchers.IO) {
                     receiver.engine?.resume()
+                    Log.i(LOG_TAG, "resumeReceiver -> ${receiver.renderer.name}")
                     receiver.receiverState = "播放中"
                 }
             }.awaitAll()
@@ -255,12 +305,13 @@ class MiPlayCastSession(
         }
     }
 
-    suspend fun addReceiver(renderer: DlnaRenderer) {
+    suspend fun addReceiver(renderer: DlnaRenderer, routeOverride: AudioChannelRoute? = null) {
         check(!closed.get()) { "MiPlay session is closed" }
         if (receivers.any { it.renderer.matchesIdentity(renderer) }) return
         check(receivers.size < MAX_RECEIVERS) { "MiPlay 音箱数量超过协议组上限" }
         check(streamingStarted) { "MiPlay 会话尚未开始，不能动态加入" }
-        val route = receivers.firstOrNull()?.channelRoute
+        val route = routeOverride
+            ?: receivers.firstOrNull()?.channelRoute
             ?: channelRoutes.firstOrNull()
             ?: AudioChannelRoute.Stereo
         val receiver = ReceiverConnection(renderer, route)
@@ -457,12 +508,12 @@ class MiPlayCastSession(
                     bindAddress = localBind,
                     advertiseV2 = true,
                     preference = MiPlayAudioCodecPreference.AutoPreferLowLatency,
-                    initialTimeOffsetUs = playbackDelayMicroseconds.toLong(),
+                    initialTimeOffsetUs = 0L,
                 )
                 engine = rustEngine
                 rustEngine.setAacEldSupported(false)
                 rustEngine.start(0)
-                reportReceiver("连接 ${renderer.host}:$CONTROL_PORT（Rust 内核）")
+                reportReceiver("正在建立连接…")
                 rustEngine.connectControl(renderer.host, CONTROL_PORT)
 
                 val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS

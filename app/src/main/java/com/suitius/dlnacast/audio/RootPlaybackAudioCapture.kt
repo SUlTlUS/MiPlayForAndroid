@@ -3,6 +3,7 @@ package com.suitius.dlnacast.audio
 import android.content.Context
 import android.util.Log
 import java.io.BufferedReader
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -58,9 +59,18 @@ class RootPlaybackAudioCapture(
             append(' ')
             append(listener.localPort)
         }
-        val process = ProcessBuilder("su", "-c", command)
-            .redirectErrorStream(true)
-            .start()
+        val process = try {
+            ProcessBuilder("su", "-c", command)
+                .redirectErrorStream(true)
+                .start()
+        } catch (error: IOException) {
+            runCatching { listener.close() }
+            server = null
+            throw IllegalStateException(
+                "未检测到可用的 Root 权限（su 不可用），请在 Root 管理器中授权或在主应用中使用免 Root 投送",
+                error,
+            )
+        }
         helper = process
         val logReader = process.inputStream.bufferedReader()
         helperLogJob = scope.launch {

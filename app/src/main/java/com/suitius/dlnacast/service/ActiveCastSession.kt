@@ -43,7 +43,11 @@ class ActiveCastSession(
     override val bufferedMilliseconds: Int get() = frames.bufferedMilliseconds
     override val overruns: Long get() = frames.overruns
     override val streamDetail: String
+        get() = "局域网无损音频"
+    override val diagnosticDetail: String
         get() = "DLNA · PCM/WAV · 缓冲 $bufferedMilliseconds ms · 丢帧 $overruns"
+    override val protocolLabel: String get() = "DLNA"
+    override val codecLabel: String get() = "PCM"
     override val failureMessage: String? get() = capture.failureMessage
     override val supportsCaptureSwitch: Boolean get() = capture.supportsUidFilter
 

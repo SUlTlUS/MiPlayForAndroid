@@ -151,14 +151,24 @@ internal fun resolveLocalIpv4For(remoteHost: String): InetAddress {
 }
 
 object MiPlayRustCore {
-    val isAvailable: Boolean = try {
-        System.loadLibrary("miplay_core")
-        System.loadLibrary("miplay_jni")
-        true
-    } catch (_: UnsatisfiedLinkError) {
-        false
-    } catch (_: SecurityException) {
-        false
+    val loadError: String?
+    val isAvailable: Boolean
+
+    init {
+        var error: String? = null
+        val loaded = try {
+            System.loadLibrary("miplay_core")
+            System.loadLibrary("miplay_jni")
+            true
+        } catch (t: UnsatisfiedLinkError) {
+            error = t.message ?: t.javaClass.simpleName
+            false
+        } catch (t: SecurityException) {
+            error = t.message ?: t.javaClass.simpleName
+            false
+        }
+        loadError = error
+        isAvailable = loaded
     }
 
     fun coreVersion(): Int = nativeCoreVersion()
@@ -174,44 +184,44 @@ object MiPlayRustCore {
         nativePcmRouteStereo(pcm, route)
             ?: error("Rust miplay_pcm_route_stereo failed")
 
-    internal external fun nativeCoreVersion(): Int
+    external fun nativeCoreVersion(): Int
 
-    internal external fun nativeEngineCreate(
+    external fun nativeEngineCreate(
         bindIpv4Be: Int,
         advertiseV2: Boolean,
         preference: Int,
         initialTimeOffsetUs: Long,
     ): Long
 
-    internal external fun nativeEngineStart(
+    external fun nativeEngineStart(
         handle: Long,
         requestedControlPort: Int,
         outPorts: IntArray,
     ): Int
 
-    internal external fun nativeEngineConnectControl(
+    external fun nativeEngineConnectControl(
         handle: Long,
         receiverIpv4Be: Int,
         controlPort: Int,
     ): Int
 
-    internal external fun nativeEngineSetAacEldSupported(handle: Long, enabled: Boolean): Int
-    internal external fun nativeEngineSetMediaEncryption(handle: Long, enabled: Boolean): Int
-    internal external fun nativeEnginePushAdts(handle: Long, adts: ByteArray, ptsUs: Long): Int
-    internal external fun nativeEnginePushPcm16(
+    external fun nativeEngineSetAacEldSupported(handle: Long, enabled: Boolean): Int
+    external fun nativeEngineSetMediaEncryption(handle: Long, enabled: Boolean): Int
+    external fun nativeEnginePushAdts(handle: Long, adts: ByteArray, ptsUs: Long): Int
+    external fun nativeEnginePushPcm16(
         handle: Long,
         pcm: ByteArray,
         sampleRate: Int,
         ptsUs: Long,
     ): Int
 
-    internal external fun nativeEnginePause(handle: Long): Int
-    internal external fun nativeEngineResume(handle: Long): Int
-    internal external fun nativeEngineSetVolume(handle: Long, volume: Int): Int
-    internal external fun nativeEngineGetVolume(handle: Long): Int
-    internal external fun nativeEngineIsPaused(handle: Long): Int
-    internal external fun nativeEngineUpdateTimeOffset(handle: Long, offsetUs: Long): Int
-    internal external fun nativeEngineSendMediaMetadata(
+    external fun nativeEnginePause(handle: Long): Int
+    external fun nativeEngineResume(handle: Long): Int
+    external fun nativeEngineSetVolume(handle: Long, volume: Int): Int
+    external fun nativeEngineGetVolume(handle: Long): Int
+    external fun nativeEngineIsPaused(handle: Long): Int
+    external fun nativeEngineUpdateTimeOffset(handle: Long, offsetUs: Long): Int
+    external fun nativeEngineSendMediaMetadata(
         handle: Long,
         artist: String?,
         album: String?,
@@ -221,33 +231,33 @@ object MiPlayRustCore {
         volume: Int,
     ): Int
 
-    internal external fun nativeEngineGetStats(
+    external fun nativeEngineGetStats(
         handle: Long,
         outLongs: LongArray,
         outDouble: DoubleArray,
     ): Int
 
-    internal external fun nativeEngineLastError(handle: Long): String
-    internal external fun nativeEngineLastNegotiation(handle: Long): String
-    internal external fun nativeEngineStop(handle: Long)
-    internal external fun nativeEngineDestroy(handle: Long)
+    external fun nativeEngineLastError(handle: Long): String
+    external fun nativeEngineLastNegotiation(handle: Long): String
+    external fun nativeEngineStop(handle: Long)
+    external fun nativeEngineDestroy(handle: Long)
 
-    internal external fun nativeDlnaCreate(
+    external fun nativeDlnaCreate(
         bindIpv4Be: Int,
         sampleRate: Int,
         channels: Int,
         bitsPerSample: Int,
     ): Long
 
-    internal external fun nativeDlnaStart(handle: Long, requestedPort: Int): Int
-    internal external fun nativeDlnaPushPcm(handle: Long, pcm: ByteArray): Int
-    internal external fun nativeDlnaGetStats(handle: Long, outLongs: LongArray): Int
-    internal external fun nativeDlnaStop(handle: Long)
-    internal external fun nativeDlnaDestroy(handle: Long)
+    external fun nativeDlnaStart(handle: Long, requestedPort: Int): Int
+    external fun nativeDlnaPushPcm(handle: Long, pcm: ByteArray): Int
+    external fun nativeDlnaGetStats(handle: Long, outLongs: LongArray): Int
+    external fun nativeDlnaStop(handle: Long)
+    external fun nativeDlnaDestroy(handle: Long)
 
-    internal external fun nativeBuildMdnsPtrQuery(serviceName: String): ByteArray?
-    internal external fun nativeParseMdnsResponseJson(packet: ByteArray): String
-    internal external fun nativePcmRouteStereo(pcm: ByteArray, route: Int): ByteArray?
+    external fun nativeBuildMdnsPtrQuery(serviceName: String): ByteArray?
+    external fun nativeParseMdnsResponseJson(packet: ByteArray): String
+    external fun nativePcmRouteStereo(pcm: ByteArray, route: Int): ByteArray?
 }
 
 class MiPlayRustEngine(
@@ -260,7 +270,8 @@ class MiPlayRustEngine(
 
     init {
         check(MiPlayRustCore.isAvailable) {
-            "Rust native core (libmiplay_core.so / libmiplay_jni.so) is not loaded"
+            "Rust native core (libmiplay_core.so / libmiplay_jni.so) is not loaded" +
+                MiPlayRustCore.loadError?.let { ": $it" }.orEmpty()
         }
         val ptr = MiPlayRustCore.nativeEngineCreate(
             ipv4ToBigEndianInt(bindAddress),
@@ -421,7 +432,8 @@ class MiPlayRustDlnaServer(
 
     init {
         check(MiPlayRustCore.isAvailable) {
-            "Rust native core (libmiplay_core.so / libmiplay_jni.so) is not loaded"
+            "Rust native core (libmiplay_core.so / libmiplay_jni.so) is not loaded" +
+                MiPlayRustCore.loadError?.let { ": $it" }.orEmpty()
         }
         val ptr = MiPlayRustCore.nativeDlnaCreate(
             ipv4ToBigEndianInt(bindAddress),

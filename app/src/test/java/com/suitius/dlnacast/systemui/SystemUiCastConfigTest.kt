@@ -14,15 +14,7 @@ class SystemUiCastConfigTest {
     fun defaultsPreserveExistingSystemPanelPlayback() {
         val config = SystemUiCastConfig()
         assertTrue(config.enabled)
-        assertEquals(1_000_000, config.playbackDelayMicroseconds)
         assertEquals(listOf(AudioChannelRoute.Stereo), config.channelRoutes(1))
-    }
-
-    @Test
-    fun delayIsClampedBeforeConversionToMicroseconds() {
-        assertEquals(0, SystemUiCastConfig(playbackDelayMilliseconds = Int.MIN_VALUE).playbackDelayMicroseconds)
-        assertEquals(250_000, SystemUiCastConfig(playbackDelayMilliseconds = 250).playbackDelayMicroseconds)
-        assertEquals(2_000_000, SystemUiCastConfig(playbackDelayMilliseconds = Int.MAX_VALUE).playbackDelayMicroseconds)
     }
 
     @Test

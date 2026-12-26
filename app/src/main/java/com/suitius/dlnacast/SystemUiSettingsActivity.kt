@@ -17,7 +17,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,7 +42,6 @@ import com.suitius.dlnacast.ui.template.ConfigureSystemBars
 import com.suitius.dlnacast.ui.template.SecondaryPageScaffold
 import com.suitius.dlnacast.ui.template.TemplateConfirmDialog
 import com.suitius.dlnacast.ui.template.TemplateListRows
-import com.suitius.dlnacast.ui.template.TemplateSlider
 import com.suitius.dlnacast.ui.template.TemplateSwitchRow
 import dev.liquidglass.ios27.Ios27ListRow
 import dev.liquidglass.ios27.Ios27ListSection
@@ -51,7 +49,6 @@ import dev.liquidglass.ios27.Ios27PageContent
 import dev.liquidglass.ios27.Ios27Tokens
 import dev.liquidglass.ios27.LocalIos27ListTypography
 import dev.liquidglass.ios27.LocalIos27PageColors
-import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 class SystemUiSettingsActivity : ComponentActivity() {
@@ -74,9 +71,6 @@ private fun SystemUiSettingsScreen(activity: ComponentActivity, onBack: () -> Un
     val dark = isSystemInDarkTheme()
     val preferences = remember(context) { SystemUiCastPreferences(context) }
     var config by remember { mutableStateOf(preferences.load()) }
-    var delayDraft by remember(config.playbackDelayMilliseconds) {
-        mutableFloatStateOf(config.playbackDelayMilliseconds.toFloat())
-    }
     val status by CastStateStore.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
@@ -146,52 +140,31 @@ private fun SystemUiSettingsScreen(activity: ComponentActivity, onBack: () -> Un
 
                 Ios27ListSection(
                     title = "音频",
-                    footer = "直接采集系统混音，不弹出系统录屏授权框。延迟和声道在下次新建投送时生效。",
+                    footer = "直接采集系统混音，不弹出系统录屏授权框。声道设置将在下次新建投送时生效。",
                 ) {
-                    val rows = listOf(0, 1, 2, 3, 4)
+                    val rows = listOf(0, 1, 2, 3)
                     TemplateListRows(rows) { row ->
                         when (row) {
-                            0 -> TemplateSlider(
-                                title = "缓冲延迟 · ${delayDraft.roundToInt()} ms",
-                                value = delayDraft,
-                                valueRange = 0f..2_000f,
-                                steps = 39,
-                                defaultValue = 1_000f,
-                                onValueChange = { delayDraft = (it / 50f).roundToInt() * 50f },
-                                onValueChangeFinished = {
-                                    save(config.copy(playbackDelayMilliseconds = delayDraft.roundToInt()))
-                                },
-                                onReset = {
-                                    delayDraft = 1_000f
-                                    save(config.copy(playbackDelayMilliseconds = 1_000))
-                                },
-                            )
-                            1 -> ChannelRouteRow(
+                            0 -> ChannelRouteRow(
                                 label = "原始立体声",
                                 checked = config.channelRoute == AudioChannelRoute.Stereo,
                                 onClick = { save(config.copy(channelRoute = AudioChannelRoute.Stereo)) },
                             )
-                            2 -> ChannelRouteRow(
+                            1 -> ChannelRouteRow(
                                 label = "仅左声道",
                                 checked = config.channelRoute == AudioChannelRoute.LeftAsMono,
                                 onClick = { save(config.copy(channelRoute = AudioChannelRoute.LeftAsMono)) },
                             )
-                            3 -> ChannelRouteRow(
+                            2 -> ChannelRouteRow(
                                 label = "仅右声道",
                                 checked = config.channelRoute == AudioChannelRoute.RightAsMono,
                                 onClick = { save(config.copy(channelRoute = AudioChannelRoute.RightAsMono)) },
                             )
-                            4 -> Ios27ListRow(
-                                title = "恢复默认音频参数",
+                            3 -> Ios27ListRow(
+                                title = "恢复默认声道设置",
                                 disclosure = false,
                                 onClick = {
-                                    delayDraft = 1_000f
-                                    save(
-                                        config.copy(
-                                            playbackDelayMilliseconds = 1_000,
-                                            channelRoute = AudioChannelRoute.Stereo,
-                                        ),
-                                    )
+                                    save(config.copy(channelRoute = AudioChannelRoute.Stereo))
                                 },
                             )
                         }

@@ -1,6 +1,9 @@
 package com.suitius.dlnacast
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -8,33 +11,56 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.CircularProgressIndicator
 import androidx.compose.material.Icon
 import androidx.compose.material.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -43,9 +69,14 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.suitius.dlnacast.audio.AudioChannelRoute
 import com.suitius.dlnacast.audio.CaptureSourceCatalog
 import com.suitius.dlnacast.model.DlnaRenderer
@@ -93,10 +124,60 @@ import dev.liquidglass.ios27.Ios27PageHeader
 import dev.liquidglass.ios27.Ios27Tokens
 import dev.liquidglass.ios27.LocalIos27ListTypography
 import dev.liquidglass.ios27.LocalIos27PageColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
+    private data class PendingCastRequest(
+        val renderers: List<DlnaRenderer>,
+        val captureUid: Int?,
+        val channelRoutes: List<AudioChannelRoute>,
+    )
+
+    private var pendingCastRequest: PendingCastRequest? = null
+
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val req = pendingCastRequest ?: return@registerForActivityResult
+        pendingCastRequest = null
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null) {
+            ContextCompat.startForegroundService(
+                this,
+                CastService.startIntent(
+                    context = this,
+                    renderers = req.renderers,
+                    protocol = CastProtocol.MIPLAY,
+                    projectionResultCode = result.resultCode,
+                    projectionData = data,
+                    captureUid = req.captureUid,
+                    channelRoutes = req.channelRoutes,
+                ),
+            )
+        } else {
+            CastStateStore.update(CastStatus.Idle())
+        }
+    }
+
+    private val runtimePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val req = pendingCastRequest ?: return@registerForActivityResult
+        val recordGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!recordGranted) {
+            pendingCastRequest = null
+            CastStateStore.update(CastStatus.Error("需要授予录音权限才能捕获系统音频"))
+            return@registerForActivityResult
+        }
+        launchMediaProjectionPrompt(req)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.decorView.isForceDarkAllowed = false
@@ -112,8 +193,8 @@ class MainActivity : ComponentActivity() {
                         onSetVolume = { volume, rendererId ->
                             startService(CastService.setVolumeIntent(this, volume, rendererId))
                         },
-                        onAddRenderer = { renderer ->
-                            startService(CastService.addRendererIntent(this, renderer))
+                        onAddRenderer = { renderer, route ->
+                            startService(CastService.addRendererIntent(this, renderer, channelRoute = route))
                         },
                         onRemoveRenderer = { rendererId ->
                             startService(CastService.removeRendererIntent(this, rendererId))
@@ -123,6 +204,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onOpenSettings = {
                             startActivity(Intent(this, SystemUiSettingsActivity::class.java))
+                        },
+                        onOpenLiquidGlassAppearance = {
+                            startActivity(Intent(this, LiquidGlassAppearanceActivity::class.java))
                         },
                     )
                 }
@@ -163,22 +247,67 @@ class MainActivity : ComponentActivity() {
 
     private fun requestCastPermissions(
         renderers: List<DlnaRenderer>,
-        protocol: CastProtocol,
         captureUid: Int?,
         channelRoutes: List<AudioChannelRoute>,
-        playbackDelayMicroseconds: Int,
     ) {
-        ContextCompat.startForegroundService(
-            this,
-            CastService.rootStartIntent(
-                context = this,
-                renderers = renderers,
-                protocol = protocol,
-                channelRoutes = channelRoutes,
-                playbackDelayMicroseconds = playbackDelayMicroseconds,
-            ),
-        )
+        lifecycleScope.launch {
+            val useRoot = captureUid == null && withContext(Dispatchers.IO) { isRootAvailable() }
+            if (useRoot) {
+                ContextCompat.startForegroundService(
+                    this@MainActivity,
+                    CastService.rootStartIntent(
+                        context = this@MainActivity,
+                        renderers = renderers,
+                        channelRoutes = channelRoutes,
+                    ),
+                )
+            } else {
+                val request = PendingCastRequest(renderers, captureUid, channelRoutes)
+                pendingCastRequest = request
+                val missing = buildList {
+                    if (ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        add(Manifest.permission.RECORD_AUDIO)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+                if (missing.isEmpty()) {
+                    launchMediaProjectionPrompt(request)
+                } else {
+                    runtimePermissionLauncher.launch(missing.toTypedArray())
+                }
+            }
+        }
     }
+
+    private fun launchMediaProjectionPrompt(request: PendingCastRequest) {
+        pendingCastRequest = request
+        val projectionManager = getSystemService(MediaProjectionManager::class.java)
+        mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+    }
+
+    private fun isRootAvailable(): Boolean = runCatching {
+        val process = ProcessBuilder("su", "-c", "id -u")
+            .redirectErrorStream(true)
+            .start()
+        val finished = process.waitFor(1_500, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            return@runCatching false
+        }
+        val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+        process.exitValue() == 0 && output == "0"
+    }.getOrDefault(false)
 }
 
 private const val MAX_MIPLAY_RECEIVERS = 63
@@ -186,15 +315,16 @@ private const val MAX_MIPLAY_RECEIVERS = 63
 @Composable
 private fun CastMainScreen(
     activity: MainActivity,
-    onStartCast: (List<DlnaRenderer>, CastProtocol, Int?, List<AudioChannelRoute>, Int) -> Unit,
+    onStartCast: (List<DlnaRenderer>, Int?, List<AudioChannelRoute>) -> Unit,
     onStopCast: () -> Unit,
     onPauseCast: () -> Unit,
     onResumeCast: () -> Unit,
     onSetVolume: (Int, String?) -> Unit,
-    onAddRenderer: (DlnaRenderer) -> Unit,
+    onAddRenderer: (DlnaRenderer, AudioChannelRoute?) -> Unit,
     onRemoveRenderer: (String) -> Unit,
     onSetCaptureUid: (Int?) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenLiquidGlassAppearance: () -> Unit,
 ) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
@@ -219,14 +349,12 @@ private fun CastMainScreen(
     }
     var scanning by remember { mutableStateOf(false) }
     var discoveryError by remember { mutableStateOf<String?>(null) }
-    var protocol by rememberSaveable { mutableStateOf(preferences.protocol) }
     val captureSources = remember(context) { CaptureSourceCatalog.load(context) }
     var selectedCaptureUid by rememberSaveable { mutableStateOf(preferences.captureUid) }
     var channelRoute by rememberSaveable { mutableStateOf(preferences.channelRoute) }
     var stereoSplit by rememberSaveable { mutableStateOf(preferences.stereoSplit) }
-    var playbackDelayMilliseconds by rememberSaveable {
-        mutableFloatStateOf(preferences.playbackDelayMilliseconds)
-    }
+    var leftRendererIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var rightRendererIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
 
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val activeTab = tab.coerceIn(0, AppTab.entries.lastIndex)
@@ -285,31 +413,48 @@ private fun CastMainScreen(
     LaunchedEffect(castStatus, renderers) {
         if (castStatus is CastStatus.Idle) {
             selectedRendererIds = emptyList()
+            leftRendererIds = emptyList()
+            rightRendererIds = emptyList()
         } else {
-            val activeIds = castStatus.activeRendererIds()
+            val activeControls = castStatus.receiverControls()
+                .filter { it.connectionState != "disconnected" }
+            val activeIds = activeControls.map { it.rendererId }
             if (activeIds.isNotEmpty()) {
-                selectedRendererIds = activeIds.map { id ->
-                    val host = castStatus.receiverControls().firstOrNull { it.rendererId == id }?.rendererHost
-                    renderers.firstOrNull { it.id == id || (!host.isNullOrBlank() && it.host == host) }?.id ?: id
+                val mappedIds = activeControls.map { ctrl ->
+                    val match = renderers.firstOrNull {
+                        it.id == ctrl.rendererId ||
+                            (ctrl.rendererHost.isNotBlank() && it.host == ctrl.rendererHost)
+                    }
+                    (match?.id ?: ctrl.rendererId) to ctrl.channelRoute
+                }
+                selectedRendererIds = mappedIds.map { it.first }
+                if (stereoSplit || mappedIds.any {
+                        it.second == AudioChannelRoute.LeftAsMono || it.second == AudioChannelRoute.RightAsMono
+                    }
+                ) {
+                    val leftFromActive = mappedIds.filter { it.second == AudioChannelRoute.LeftAsMono }.map { it.first }
+                    val rightFromActive = mappedIds.filter { it.second == AudioChannelRoute.RightAsMono }.map { it.first }
+                    if (leftFromActive.isNotEmpty() || rightFromActive.isNotEmpty()) {
+                        leftRendererIds = leftFromActive
+                        rightRendererIds = rightFromActive
+                    }
                 }
             } else if (castStatus is CastStatus.Error) {
                 selectedRendererIds = emptyList()
+                leftRendererIds = emptyList()
+                rightRendererIds = emptyList()
             }
         }
     }
     LaunchedEffect(
-        protocol,
         selectedCaptureUid,
         channelRoute,
-        playbackDelayMilliseconds,
         selectedRendererIds,
         stereoSplit,
     ) {
         preferences.save(
-            protocol,
             selectedCaptureUid,
             channelRoute,
-            playbackDelayMilliseconds.toInt(),
             selectedRendererIds,
             stereoSplit,
         )
@@ -323,38 +468,88 @@ private fun CastMainScreen(
         }
         onStartCast(
             selected,
-            protocol,
             selectedCaptureUid,
             if (stereoSplit && selected.size == 2) {
                 listOf(AudioChannelRoute.LeftAsMono, AudioChannelRoute.RightAsMono)
             } else {
                 List(selected.size) { channelRoute }
             },
-            playbackDelayMilliseconds.toInt() * 1_000,
         )
+    }
+
+    fun startStereoSplitCast(leftIds: List<String>, rightIds: List<String>) {
+        val leftList = leftIds.mapNotNull { id -> renderers.firstOrNull { it.id == id } }
+        val rightList = rightIds.mapNotNull { id -> renderers.firstOrNull { it.id == id } }
+        if (leftList.isEmpty() && rightList.isEmpty()) {
+            onStopCast()
+            return
+        }
+        if (leftList.isEmpty() || rightList.isEmpty()) return
+        val combined = leftList + rightList
+        val routes = List(leftList.size) { AudioChannelRoute.LeftAsMono } +
+            List(rightList.size) { AudioChannelRoute.RightAsMono }
+        onStartCast(combined, selectedCaptureUid, routes)
+    }
+
+    fun toggleStereoChannel(renderer: DlnaRenderer, targetRoute: AudioChannelRoute) {
+        if (castStatus is CastStatus.Preparing) return
+        val isLeft = targetRoute == AudioChannelRoute.LeftAsMono
+        val inLeft = renderer.id in leftRendererIds
+        val inRight = renderer.id in rightRendererIds
+        val removing = (isLeft && inLeft) || (!isLeft && inRight)
+        val newLeft = when {
+            isLeft && inLeft -> leftRendererIds - renderer.id
+            isLeft -> (leftRendererIds + renderer.id).distinct()
+            else -> leftRendererIds - renderer.id
+        }
+        val newRight = when {
+            !isLeft && inRight -> rightRendererIds - renderer.id
+            !isLeft -> (rightRendererIds + renderer.id).distinct()
+            else -> rightRendererIds - renderer.id
+        }
+        leftRendererIds = newLeft
+        rightRendererIds = newRight
+        selectedRendererIds = (newLeft + newRight).distinct()
+
+        val status = castStatus
+        if (status is CastStatus.Streaming && status.supportsPlaybackControl) {
+            when {
+                removing -> {
+                    if (selectedRendererIds.isEmpty()) {
+                        onStopCast()
+                    } else {
+                        onRemoveRenderer(status.controlFor(renderer.id, renderer.host)?.rendererId ?: renderer.id)
+                    }
+                }
+                !inLeft && !inRight -> onAddRenderer(renderer, targetRoute)
+                else -> startStereoSplitCast(newLeft, newRight) // Switched L <-> R on an active speaker
+            }
+        } else {
+            startStereoSplitCast(newLeft, newRight)
+        }
     }
 
     fun toggleRenderer(renderer: DlnaRenderer) {
         if (castStatus is CastStatus.Preparing) return
         val selected = renderer.id in selectedRendererIds
-        if (castStatus is CastStatus.Streaming && protocol == CastProtocol.MIPLAY) {
+        val status = castStatus
+        if (status is CastStatus.Streaming && status.supportsPlaybackControl) {
             if (selected) {
                 if (selectedRendererIds.size <= 1) {
                     selectedRendererIds = emptyList()
                     onStopCast()
                 } else {
                     selectedRendererIds = selectedRendererIds - renderer.id
-                    onRemoveRenderer(castStatus.controlFor(renderer.id, renderer.host)?.rendererId ?: renderer.id)
+                    onRemoveRenderer(status.controlFor(renderer.id, renderer.host)?.rendererId ?: renderer.id)
                 }
             } else {
                 selectedRendererIds += renderer.id
-                onAddRenderer(renderer)
+                onAddRenderer(renderer, channelRoute)
             }
             return
         }
         val updated = when {
             selected -> selectedRendererIds - renderer.id
-            protocol == CastProtocol.DLNA -> listOf(renderer.id)
             selectedRendererIds.size < MAX_MIPLAY_RECEIVERS -> selectedRendererIds + renderer.id
             else -> selectedRendererIds.drop(1) + renderer.id
         }
@@ -479,37 +674,39 @@ private fun CastMainScreen(
                     when (page) {
                         0 -> CastTabContent(
                             castStatus = castStatus,
-                            protocol = protocol,
                             renderers = renderers,
                             selectedRendererIds = selectedRendererIds,
+                            leftRendererIds = leftRendererIds,
+                            rightRendererIds = rightRendererIds,
                             stereoSplit = stereoSplit,
                             scanning = scanning,
                             discoveryError = discoveryError,
                             onRefresh = ::discover,
                             onToggleRenderer = ::toggleRenderer,
+                            onToggleStereoChannel = ::toggleStereoChannel,
                             onPauseCast = onPauseCast,
                             onResumeCast = onResumeCast,
                             onStopCast = onStopCast,
                             onSetVolume = onSetVolume,
                         )
                         1 -> AudioTabContent(
-                            protocol = protocol,
                             sessionActive = sessionActive,
-                            playbackDelayMilliseconds = playbackDelayMilliseconds,
                             stereoSplit = stereoSplit,
                             channelRoute = channelRoute,
                             selectedSourceLabel = selectedSource.label,
-                            onProtocolChange = {
-                                protocol = it
-                                selectedRendererIds = emptyList()
+                            onStereoSplitChange = {
+                                stereoSplit = it
+                                if (!it) {
+                                    leftRendererIds = emptyList()
+                                    rightRendererIds = emptyList()
+                                }
                             },
-                            onDelayChange = { playbackDelayMilliseconds = it },
-                            onStereoSplitChange = { stereoSplit = it },
                             onChannelRouteChange = { channelRoute = it },
                             onOpenCaptureSheet = { captureSheetVisible = true },
                         )
                         else -> SettingsTabContent(
                             material = appearance.material,
+                            tintLevel = appearance.tintLevel,
                             sysUiEnabled = systemUiPrefs.load().enabled,
                             hideMaterialValue = appearance.native == null && materialMenuMounted,
                             onAnchorRect = { anchorRect = it },
@@ -521,6 +718,7 @@ private fun CastMainScreen(
                                 }
                                 materialMenuOpen = true
                             },
+                            onOpenLiquidGlassAppearance = onOpenLiquidGlassAppearance,
                             onOpenSystemUiSettings = onOpenSettings,
                         )
                     }
@@ -533,100 +731,56 @@ private fun CastMainScreen(
 @Composable
 private fun CastTabContent(
     castStatus: CastStatus,
-    protocol: CastProtocol,
     renderers: List<DlnaRenderer>,
     selectedRendererIds: List<String>,
+    leftRendererIds: List<String>,
+    rightRendererIds: List<String>,
     stereoSplit: Boolean,
     scanning: Boolean,
     discoveryError: String?,
     onRefresh: () -> Unit,
     onToggleRenderer: (DlnaRenderer) -> Unit,
+    onToggleStereoChannel: (DlnaRenderer, AudioChannelRoute) -> Unit,
     onPauseCast: () -> Unit,
     onResumeCast: () -> Unit,
     onStopCast: () -> Unit,
     onSetVolume: (Int, String?) -> Unit,
 ) {
     val colors = LocalIos27PageColors.current
+    val dark = isSystemInDarkTheme()
     val streaming = castStatus as? CastStatus.Streaming
-    val (statusTitle, statusDetail) = when (castStatus) {
-        is CastStatus.Idle -> "等待投送" to "勾选一台音箱即可开始"
-        is CastStatus.Preparing -> "正在连接" to castStatus.message
-        is CastStatus.Streaming -> "正在投送到 ${castStatus.rendererName}" to castStatus.detail
-        is CastStatus.Error -> "投送未启动" to castStatus.message
-    }
 
-    Ios27ListSection(title = "投送状态") {
-        val statusItems = buildList {
-            add(0)
-            if (streaming != null) {
-                if (streaming.supportsPlaybackControl) add(1)
-                add(2)
-                if (streaming.receiverVolume != null && streaming.receiverControls.size > 1) add(3)
-            } else if (castStatus is CastStatus.Preparing) {
-                add(2)
-            }
+    val stereoHint = if (stereoSplit && streaming == null && castStatus !is CastStatus.Preparing) {
+        when {
+            leftRendererIds.isNotEmpty() && rightRendererIds.isEmpty() -> "请为右声道再选择至少一台音箱"
+            rightRendererIds.isNotEmpty() && leftRendererIds.isEmpty() -> "请为左声道再选择至少一台音箱"
+            else -> null
         }
-        TemplateListRows(statusItems) { item ->
-            when (item) {
-                0 -> Ios27ListRow(
-                    title = statusTitle,
-                    detail = statusDetail,
-                    disclosure = false,
-                    trailing = {
-                        Text(
-                            if (protocol == CastProtocol.MIPLAY) "MiPlay" else "DLNA",
-                            style = Ios27Tokens.Type.Body,
-                            color = if (castStatus is CastStatus.Error) {
-                                Color(if (isSystemInDarkTheme()) 0xFFFF453A else 0xFFFF3B30)
-                            } else colors.secondaryLabel,
-                        )
-                    },
-                )
-                1 -> Ios27ListRow(
-                    title = if (streaming?.receiverPaused == true) "继续播放" else "暂停音箱",
-                    disclosure = false,
-                    onClick = if (streaming?.receiverPaused == true) onResumeCast else onPauseCast,
-                )
-                2 -> Ios27ListRow(
-                    title = if (castStatus is CastStatus.Preparing) "取消连接" else "停止投送",
-                    disclosure = false,
-                    onClick = onStopCast,
-                )
-                3 -> if (streaming != null) {
-                    ReceiverVolumeRow(
-                        volume = streaming.receiverControls.mapNotNull { it.volume }.maxOrNull() ?: 0,
-                        pending = if (streaming.receiverControls.any { it.pendingVolume != null }) {
-                            streaming.receiverControls.mapNotNull { it.displayVolume }.maxOrNull()
-                        } else null,
-                        revision = streaming.revision,
-                        sessionId = streaming.sessionId,
-                        label = "全部音箱音量",
-                        enabled = streaming.receiverControls.all {
-                            it.connectionState == "connected" && it.volume != null
-                        },
-                        onSetVolume = { volume -> onSetVolume(volume, null) },
-                    )
-                }
-            }
-        }
-    }
+    } else null
 
-    val visibleRenderers = if (protocol == CastProtocol.MIPLAY) {
-        systemUiRenderers(renderers, castStatus, castStatus.activeRendererIds().toSet(), true)
-    } else {
-        renderers.filter { it.avTransportControlUrl.isNotBlank() }
-    }
+    CastStatusCard(
+        castStatus = castStatus,
+        stereoSplit = stereoSplit,
+        stereoHint = stereoHint,
+        leftCount = leftRendererIds.size,
+        rightCount = rightRendererIds.size,
+        dark = dark,
+        onPauseCast = onPauseCast,
+        onResumeCast = onResumeCast,
+        onStopCast = onStopCast,
+        onSetVolume = onSetVolume,
+    )
+
+    val visibleRenderers = systemUiRenderers(renderers, castStatus, castStatus.activeRendererIds().toSet(), true)
 
     Ios27ListSection(
         title = "播放设备",
-        footer = if (castStatus is CastStatus.Streaming) {
-            if (protocol == CastProtocol.MIPLAY) {
-                "MiPlay 播放中更改勾选会在当前会话加入或移除音箱。"
-            } else {
-                "更改勾选会重新请求 Android 音频捕获授权，并按新设备组合重启投送。"
-            }
-        } else {
-            "把手机正在播放的声音投到同一 Wi-Fi 下的小爱音箱；点击右下角刷新按钮可重新搜索。"
+        footer = when {
+            stereoSplit -> "立体声拆分已开启：点按音箱右侧「左 / 右」分别分配声道，左右各至少一台即可开始播放。"
+            castStatus is CastStatus.Streaming && castStatus.supportsPlaybackControl ->
+                "MiPlay 播放中更改勾选会在当前会话动态加入或移除音箱。"
+            castStatus is CastStatus.Streaming -> "更改勾选会按新设备组合重启投送。"
+            else -> "把手机正在播放的声音投到同一 Wi-Fi 下的音箱；点击右下角刷新按钮可重新搜索。"
         },
     ) {
         if (visibleRenderers.isEmpty()) {
@@ -658,15 +812,15 @@ private fun CastTabContent(
             }
         } else {
             TemplateListRows(visibleRenderers) { renderer ->
-                val isSelected = renderer.id in selectedRendererIds
-                val selectedIndex = streaming?.receiverControls?.indexOfFirst {
-                    it.rendererId == renderer.id ||
-                        (it.rendererHost.isNotBlank() && it.rendererHost == renderer.host)
-                } ?: -1
+                val inLeft = renderer.id in leftRendererIds
+                val inRight = renderer.id in rightRendererIds
+                val isSelected = if (stereoSplit) (inLeft || inRight) else (renderer.id in selectedRendererIds)
                 val receiver = castStatus.controlFor(renderer.id, renderer.host)
-                val channelLabel = if (stereoSplit && selectedIndex >= 0) {
-                    if (selectedIndex == 0) "左声道" else "右声道"
-                } else null
+                val channelLabel = when {
+                    stereoSplit && inLeft -> "左声道"
+                    stereoSplit && inRight -> "右声道"
+                    else -> null
+                }
                 val canControlVolume = receiver?.displayVolume != null &&
                     receiver.volume != null &&
                     receiver.connectionState == "connected"
@@ -677,9 +831,24 @@ private fun CastTabContent(
                         detail = listOfNotNull(channelLabel, renderer.host).joinToString(" · "),
                         disclosure = false,
                         modifier = Modifier.semantics { selected = isSelected },
-                        onClick = { onToggleRenderer(renderer) },
+                        onClick = if (stereoSplit) null else ({ onToggleRenderer(renderer) }),
                         trailing = {
-                            if (isSelected) {
+                            if (stereoSplit) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ChannelChip(
+                                        label = "左",
+                                        active = inLeft,
+                                        enabled = castStatus !is CastStatus.Preparing,
+                                        onClick = { onToggleStereoChannel(renderer, AudioChannelRoute.LeftAsMono) },
+                                    )
+                                    ChannelChip(
+                                        label = "右",
+                                        active = inRight,
+                                        enabled = castStatus !is CastStatus.Preparing,
+                                        onClick = { onToggleStereoChannel(renderer, AudioChannelRoute.RightAsMono) },
+                                    )
+                                }
+                            } else if (isSelected) {
                                 Icon(
                                     Icons.Rounded.Check,
                                     contentDescription = "已选择",
@@ -704,6 +873,452 @@ private fun CastTabContent(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChannelChip(
+    label: String,
+    active: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalIos27PageColors.current
+    val bg = if (active) colors.accent else colors.page.copy(alpha = 0.72f)
+    val fg = if (active) Color.White else colors.secondaryLabel
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .border(
+                width = if (active) 0.dp else 0.7.dp,
+                color = if (active) Color.Transparent else colors.separator,
+                shape = RoundedCornerShape(10.dp),
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (enabled) fg else fg.copy(alpha = 0.45f),
+        )
+    }
+}
+
+@Composable
+private fun CastStatusCard(
+    castStatus: CastStatus,
+    stereoSplit: Boolean,
+    stereoHint: String?,
+    leftCount: Int,
+    rightCount: Int,
+    dark: Boolean,
+    onPauseCast: () -> Unit,
+    onResumeCast: () -> Unit,
+    onStopCast: () -> Unit,
+    onSetVolume: (Int, String?) -> Unit,
+) {
+    val colors = LocalIos27PageColors.current
+    val streaming = castStatus as? CastStatus.Streaming
+    val isActiveAudio = streaming != null && !streaming.receiverPaused
+    val accentGreen = Color(if (dark) 0xFF30D158 else 0xFF34C759)
+    val errorRed = Color(if (dark) 0xFFFF453A else 0xFFFF3B30)
+    val pillBg = colors.page.copy(alpha = if (dark) 0.55f else 0.75f)
+
+    var elapsedSeconds by remember(streaming?.sessionId, streaming?.startedAtElapsedMs) {
+        mutableLongStateOf(0L)
+    }
+    LaunchedEffect(streaming?.sessionId, streaming?.startedAtElapsedMs) {
+        val origin = streaming?.startedAtElapsedMs ?: 0L
+        if (origin <= 0L) {
+            elapsedSeconds = 0L
+            return@LaunchedEffect
+        }
+        while (true) {
+            elapsedSeconds = ((SystemClock.elapsedRealtime() - origin) / 1000L).coerceAtLeast(0L)
+            delay(1_000L)
+        }
+    }
+
+    val durationText = "%02d:%02d".format(elapsedSeconds / 60L, elapsedSeconds % 60L)
+    val protocolBadge = when (streaming) {
+        null -> "自动路由"
+        else -> listOf(streaming.protocolLabel, streaming.codecLabel)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+    }
+    val stateLabel = when {
+        castStatus is CastStatus.Error -> "异常"
+        isActiveAudio -> "正在播放"
+        streaming?.receiverPaused == true -> "已暂停"
+        castStatus is CastStatus.Preparing -> "正在连接"
+        else -> "空闲"
+    }
+
+    Ios27ListSection(title = "投送状态") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Header row with live state + duration & protocol badges
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(
+                                color = when {
+                                    castStatus is CastStatus.Error -> errorRed
+                                    isActiveAudio -> accentGreen
+                                    streaming?.receiverPaused == true -> colors.accent
+                                    castStatus is CastStatus.Preparing -> colors.accent
+                                    else -> colors.secondaryLabel.copy(alpha = 0.45f)
+                                },
+                                shape = CircleShape,
+                            ),
+                    )
+                    Text(
+                        text = stateLabel,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.secondaryLabel,
+                    )
+                }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (streaming != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(pillBg)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = durationText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            color = colors.secondaryLabel,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pillBg)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (streaming?.mediaEncrypted == true) {
+                        Icon(
+                            Icons.Rounded.Lock,
+                            contentDescription = "已加密",
+                            tint = accentGreen,
+                            modifier = Modifier.size(11.dp),
+                        )
+                    }
+                    Text(
+                        text = protocolBadge,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.secondaryLabel,
+                    )
+                }
+            }
+        }
+
+        // Hero row: circular status glyph + title/subtitle + 5-bar waveform
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            castStatus is CastStatus.Error -> errorRed.copy(alpha = 0.14f)
+                            isActiveAudio -> colors.accent.copy(alpha = 0.14f)
+                            else -> pillBg
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    castStatus is CastStatus.Preparing -> CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.accent,
+                    )
+                    castStatus is CastStatus.Error -> Icon(
+                        Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = errorRed,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    streaming != null && !streaming.receiverPaused -> PauseGlyph(
+                        color = colors.accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    else -> Icon(
+                        Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = if (streaming != null) colors.accent else colors.secondaryLabel,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = when (castStatus) {
+                        is CastStatus.Idle -> "未在投送"
+                        is CastStatus.Preparing -> "正在连接…"
+                        is CastStatus.Streaming -> castStatus.rendererName
+                        is CastStatus.Error -> "投送失败"
+                    },
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = when {
+                        stereoHint != null -> stereoHint
+                        castStatus is CastStatus.Idle -> "在下方选择音箱即可开始"
+                        castStatus is CastStatus.Preparing -> castStatus.message
+                        castStatus is CastStatus.Streaming ->
+                            if (castStatus.receiverPaused) "已暂停" else "正在无线播放"
+                        castStatus is CastStatus.Error -> castStatus.message
+                        else -> ""
+                    },
+                    fontSize = 12.sp,
+                    color = if (castStatus is CastStatus.Error) errorRed else colors.secondaryLabel,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            StatusWaveformBars(
+                active = isActiveAudio,
+                color = if (isActiveAudio) colors.accent else colors.secondaryLabel.copy(alpha = 0.35f),
+            )
+        }
+
+        // 4-tile live telemetry grid (Windows-style)
+        if (streaming != null) {
+            val speakersValue = if (stereoSplit && (leftCount > 0 || rightCount > 0)) {
+                "L$leftCount·R$rightCount"
+            } else {
+                "${streaming.receiverControls.count { it.connectionState == "connected" }.coerceAtLeast(1)} 台"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MetricTile("音箱", speakersValue, pillBg, Modifier.weight(1f))
+                MetricTile("缓冲", "${streaming.bufferedMs} ms", pillBg, Modifier.weight(1f))
+                MetricTile(
+                    "延迟",
+                    if (streaming.receiverLatencyMs > 0) "${streaming.receiverLatencyMs} ms" else "--",
+                    pillBg,
+                    Modifier.weight(1f),
+                )
+                MetricTile("丢帧", "${streaming.overruns}", pillBg, Modifier.weight(1f))
+            }
+        }
+
+        // Action buttons
+        if (streaming != null || castStatus is CastStatus.Preparing) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (streaming != null && streaming.supportsPlaybackControl) {
+                    val paused = streaming.receiverPaused
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.accent.copy(alpha = 0.14f))
+                            .clickable(onClick = if (paused) onResumeCast else onPauseCast)
+                            .padding(vertical = 11.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (paused) {
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            PauseGlyph(color = colors.accent, modifier = Modifier.size(13.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (paused) "继续播放" else "暂停音箱",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accent,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(errorRed.copy(alpha = 0.12f))
+                        .clickable(onClick = onStopCast)
+                        .padding(vertical = 11.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(RoundedCornerShape(2.5.dp))
+                            .background(errorRed),
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = if (castStatus is CastStatus.Preparing) "取消连接" else "停止投送",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = errorRed,
+                    )
+                }
+            }
+        }
+
+        // Group volume slider for multi-speaker sessions
+        if (streaming != null && streaming.receiverVolume != null && streaming.receiverControls.size > 1) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.6.dp)
+                    .background(colors.separator.copy(alpha = 0.6f)),
+            )
+            ReceiverVolumeRow(
+                volume = streaming.receiverControls.mapNotNull { it.volume }.maxOrNull() ?: 0,
+                pending = if (streaming.receiverControls.any { it.pendingVolume != null }) {
+                    streaming.receiverControls.mapNotNull { it.displayVolume }.maxOrNull()
+                } else null,
+                revision = streaming.revision,
+                sessionId = streaming.sessionId,
+                label = "全部音箱音量",
+                enabled = streaming.receiverControls.all {
+                    it.connectionState == "connected" && it.volume != null
+                },
+                onSetVolume = { volume -> onSetVolume(volume, null) },
+            )
+        }
+        }
+    }
+}
+
+@Composable
+private fun MetricTile(
+    label: String,
+    value: String,
+    background: Color,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalIos27PageColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(background)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            color = colors.secondaryLabel,
+            maxLines = 1,
+        )
+        Text(
+            text = value,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace,
+            color = colors.label,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PauseGlyph(color: Color, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(4.dp).height(14.dp).clip(RoundedCornerShape(2.dp)).background(color))
+        Box(Modifier.width(4.dp).height(14.dp).clip(RoundedCornerShape(2.dp)).background(color))
+    }
+}
+
+@Composable
+private fun StatusWaveformBars(active: Boolean, color: Color) {
+    val transition = rememberInfiniteTransition(label = "cast_wave")
+    val barHeights = if (active) {
+        val phases = listOf(0, 140, 280, 190, 90)
+        val peaks = listOf(0.55f, 0.92f, 1.0f, 0.78f, 0.48f)
+        phases.mapIndexed { idx, delayMs ->
+            val anim by transition.animateFloat(
+                initialValue = 0.22f,
+                targetValue = peaks[idx],
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 480 + idx * 55, delayMillis = delayMs, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "wave_$idx",
+            )
+            anim
+        }
+    } else {
+        listOf(0.28f, 0.50f, 0.78f, 0.50f, 0.28f)
+    }
+    Row(
+        modifier = Modifier.height(28.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        barHeights.forEach { fraction ->
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height((26f * fraction).dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(color),
+            )
         }
     }
 }
@@ -746,40 +1361,44 @@ private fun ReceiverVolumeRow(
 
 @Composable
 private fun AudioTabContent(
-    protocol: CastProtocol,
     sessionActive: Boolean,
-    playbackDelayMilliseconds: Float,
     stereoSplit: Boolean,
     channelRoute: AudioChannelRoute,
     selectedSourceLabel: String,
-    onProtocolChange: (CastProtocol) -> Unit,
-    onDelayChange: (Float) -> Unit,
     onStereoSplitChange: (Boolean) -> Unit,
     onChannelRouteChange: (AudioChannelRoute) -> Unit,
     onOpenCaptureSheet: () -> Unit,
 ) {
     val colors = LocalIos27PageColors.current
-    Ios27ListSection(
-        title = "传输方式",
-        footer = if (protocol == CastProtocol.MIPLAY) {
-            "小米原生 8899 + WFD 音频链路；默认提前量 1000 ms，双音箱使用同一时间基准。"
-        } else {
-            "UPnP PCM/WAV 兼容链路。"
-        },
-    ) {
-        val protocolItems = buildList {
-            add(CastProtocol.MIPLAY)
-            add(CastProtocol.DLNA)
-            if (protocol == CastProtocol.MIPLAY) add(null)
+    Ios27ListSection(title = "声道设置") {
+        val channelItems = buildList<AudioChannelRoute?> {
+            add(null)
+            if (!stereoSplit) {
+                add(AudioChannelRoute.Stereo)
+                add(AudioChannelRoute.LeftAsMono)
+                add(AudioChannelRoute.RightAsMono)
+            }
         }
-        TemplateListRows(protocolItems) { item ->
-            if (item != null) {
-                val checked = protocol == item
+        TemplateListRows(channelItems) { route ->
+            if (route == null) {
+                TemplateSwitchRow(
+                    title = "立体声拆分",
+                    checked = stereoSplit,
+                    enabled = !sessionActive,
+                    onCheckedChange = onStereoSplitChange,
+                )
+            } else {
+                val checked = channelRoute == route
+                val label = when (route) {
+                    AudioChannelRoute.Stereo -> "立体声"
+                    AudioChannelRoute.LeftAsMono -> "左声道"
+                    AudioChannelRoute.RightAsMono -> "右声道"
+                }
                 Ios27ListRow(
-                    title = if (item == CastProtocol.MIPLAY) "MiPlay" else "DLNA",
+                    title = label,
                     disclosure = false,
                     modifier = Modifier.semantics { selected = checked },
-                    onClick = if (!sessionActive) ({ onProtocolChange(item) }) else null,
+                    onClick = if (!sessionActive) ({ onChannelRouteChange(route) }) else null,
                     trailing = {
                         if (checked) {
                             Icon(
@@ -791,63 +1410,6 @@ private fun AudioTabContent(
                         }
                     },
                 )
-            } else {
-                TemplateSlider(
-                    title = "MiPlay 播放提前量 · ${playbackDelayMilliseconds.toInt()} ms",
-                    value = playbackDelayMilliseconds,
-                    valueRange = 0f..2_000f,
-                    steps = 39,
-                    enabled = !sessionActive,
-                    defaultValue = 1_000f,
-                    onValueChange = onDelayChange,
-                    onReset = { onDelayChange(1_000f) },
-                )
-            }
-        }
-    }
-
-    if (protocol == CastProtocol.MIPLAY) {
-        Ios27ListSection(title = "声道设置") {
-            val channelItems = buildList<AudioChannelRoute?> {
-                add(null)
-                if (!stereoSplit) {
-                    add(AudioChannelRoute.Stereo)
-                    add(AudioChannelRoute.LeftAsMono)
-                    add(AudioChannelRoute.RightAsMono)
-                }
-            }
-            TemplateListRows(channelItems) { route ->
-                if (route == null) {
-                    TemplateSwitchRow(
-                        title = "立体声拆分",
-                        checked = stereoSplit,
-                        enabled = !sessionActive,
-                        onCheckedChange = onStereoSplitChange,
-                    )
-                } else {
-                    val checked = channelRoute == route
-                    val label = when (route) {
-                        AudioChannelRoute.Stereo -> "立体声"
-                        AudioChannelRoute.LeftAsMono -> "左声道"
-                        AudioChannelRoute.RightAsMono -> "右声道"
-                    }
-                    Ios27ListRow(
-                        title = label,
-                        disclosure = false,
-                        modifier = Modifier.semantics { selected = checked },
-                        onClick = if (!sessionActive) ({ onChannelRouteChange(route) }) else null,
-                        trailing = {
-                            if (checked) {
-                                Icon(
-                                    Icons.Rounded.Check,
-                                    contentDescription = "已选择",
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        },
-                    )
-                }
             }
         }
     }
@@ -868,25 +1430,42 @@ private fun AudioTabContent(
 @Composable
 private fun SettingsTabContent(
     material: MaterialStyle,
+    tintLevel: Float,
     sysUiEnabled: Boolean,
     hideMaterialValue: Boolean,
     onAnchorRect: (Rect) -> Unit,
     onAnchorView: (View) -> Unit,
     onAnchorViewRelease: (View) -> Unit,
     onOpenMaterialMenu: () -> Unit,
+    onOpenLiquidGlassAppearance: () -> Unit,
     onOpenSystemUiSettings: () -> Unit,
 ) {
     val colors = LocalIos27PageColors.current
+    val tintLabel = when {
+        tintLevel <= 0.1f -> "清透"
+        tintLevel >= 0.9f -> "着墨"
+        else -> "均衡"
+    }
     Ios27ListSection(title = "外观") {
-        OptionPopupRow(
-            title = "界面材质",
-            valueText = material.title,
-            hideValue = hideMaterialValue,
-            onAnchorRect = onAnchorRect,
-            onAnchorView = onAnchorView,
-            onAnchorViewRelease = onAnchorViewRelease,
-            onClick = onOpenMaterialMenu,
-        )
+        TemplateListRows(listOf(0, 1)) { row ->
+            when (row) {
+                0 -> OptionPopupRow(
+                    title = "界面材质",
+                    valueText = material.title,
+                    hideValue = hideMaterialValue,
+                    onAnchorRect = onAnchorRect,
+                    onAnchorView = onAnchorView,
+                    onAnchorViewRelease = onAnchorViewRelease,
+                    onClick = onOpenMaterialMenu,
+                )
+                else -> Ios27ListRow(
+                    title = "Liquid Glass",
+                    detail = tintLabel,
+                    disclosure = true,
+                    onClick = onOpenLiquidGlassAppearance,
+                )
+            }
+        }
     }
 
     Ios27ListSection(

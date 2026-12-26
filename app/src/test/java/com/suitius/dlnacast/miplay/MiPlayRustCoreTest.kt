@@ -101,4 +101,27 @@ class MiPlayRustCoreTest {
         assertEquals(100L, connected.framesSent)
         assertEquals(409_600L, connected.bytesSent)
     }
+
+    @Test
+    fun wrapsRawAacLcWithValidAdtsHeaderAndIsIdempotent() {
+        val raw = ByteArray(300) { (it and 0xFF).toByte() }
+        val adts = wrapAacLcAdts48kStereo(raw)
+        assertEquals(307, adts.size)
+        assertEquals(0xFF.toByte(), adts[0])
+        assertEquals(0xF1.toByte(), adts[1])
+        val profile = (adts[2].toInt() and 0xFF) shr 6
+        val freqIdx = ((adts[2].toInt() and 0xFF) shr 2) and 0x0F
+        val channels = ((adts[2].toInt() and 0x01) shl 2) or ((adts[3].toInt() and 0xFF) shr 6)
+        val frameLen = ((adts[3].toInt() and 0x03) shl 11) or
+            ((adts[4].toInt() and 0xFF) shl 3) or
+            ((adts[5].toInt() and 0xFF) shr 5)
+        assertEquals(1, profile)
+        assertEquals(3, freqIdx)
+        assertEquals(2, channels)
+        assertEquals(307, frameLen)
+
+        val wrappedAgain = wrapAacLcAdts48kStereo(adts)
+        assertEquals(307, wrappedAgain.size)
+        assertTrue(adts.contentEquals(wrappedAgain))
+    }
 }

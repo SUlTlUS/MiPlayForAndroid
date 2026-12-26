@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -33,6 +34,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.UUID
 
 class CastService : Service() {
@@ -43,6 +46,7 @@ class CastService : Service() {
     private val sessionMutationMutex = Mutex()
     private val playbackControlMutex = Mutex()
     private var activeSessionId: String? = null
+    private var sessionStartedAtElapsedMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -69,7 +73,10 @@ class CastService : Service() {
             }
             ACTION_ADD_RENDERER -> {
                 val renderer = intent.singleRendererOrNull() ?: return START_NOT_STICKY
-                controlMiPlaySession(intent.requestId()) { it.addReceiver(renderer) }
+                val route = intent.getStringExtra(EXTRA_SINGLE_CHANNEL_ROUTE)?.let { value ->
+                    AudioChannelRoute.entries.firstOrNull { it.name == value }
+                }
+                controlMiPlaySession(intent.requestId()) { it.addReceiver(renderer, route) }
             }
             ACTION_REMOVE_RENDERER -> {
                 val rendererId = intent.getStringExtra(EXTRA_SINGLE_RENDERER_ID) ?: return START_NOT_STICKY
@@ -90,10 +97,6 @@ class CastService : Service() {
         val captureUid = intent.getIntExtra(EXTRA_CAPTURE_UID, NO_CAPTURE_UID).takeUnless { it == NO_CAPTURE_UID }
         val channelRoutes = intent.channelRoutes(renderers.size)
         val channelRoute = channelRoutes.firstOrNull() ?: AudioChannelRoute.Stereo
-        val playbackDelayMicroseconds = intent.getIntExtra(
-            EXTRA_PLAYBACK_DELAY_MICROSECONDS,
-            DEFAULT_PLAYBACK_DELAY_MICROSECONDS,
-        ).coerceIn(0, MAXIMUM_PLAYBACK_DELAY_MICROSECONDS)
         val projectionResultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Int.MIN_VALUE)
         if (renderer == null || (!rootCapture && (projectionData == null || projectionResultCode == Int.MIN_VALUE))) {
             CastStateStore.update(CastStatus.Error("投送参数不完整，请返回应用后重试"))
@@ -147,7 +150,18 @@ class CastService : Service() {
                         }
                         Unit
                     }
-                    when (protocol) {
+                    val effectiveProtocol = if (
+                        protocol == CastProtocol.MIPLAY &&
+                        renderers.size == 1 &&
+                        renderer.avTransportControlUrl.isNotBlank() &&
+                        !isMiPlayPortReachable(renderer.host)
+                    ) {
+                        Log.i(LOG_TAG, "MiPlay port 8899 unreachable on ${renderer.host}; auto-falling back to DLNA")
+                        CastProtocol.DLNA
+                    } else {
+                        protocol
+                    }
+                    when (effectiveProtocol) {
                         CastProtocol.DLNA -> ActiveCastSession(
                             applicationContext,
                             renderer,
@@ -165,7 +179,6 @@ class CastService : Service() {
                             onProjectionStopped = projectionStopped,
                             matchingUid = captureUid,
                             channelRoutes = channelRoutes,
-                            playbackDelayMicroseconds = playbackDelayMicroseconds,
                             rootCapture = rootCapture,
                             report = { phase ->
                                 scope.launch {
@@ -195,6 +208,7 @@ class CastService : Service() {
                 val newSession = candidate
                 withContext(Dispatchers.IO) { newSession.start() }
                 session = newSession
+                sessionStartedAtElapsedMs = SystemClock.elapsedRealtime()
                 val rendererNames = renderers.joinToString { it.name }
                 updateNotification("正在投送到 $rendererNames")
                 publishSessionState(sessionId, newSession)
@@ -209,8 +223,10 @@ class CastService : Service() {
                             detail = "${newSession.streamDetail} · $failure",
                             operationError = failure,
                         )
+                    } else {
+                        publishSessionState(sessionId, newSession)
                     }
-                    Log.i(LOG_TAG, newSession.streamDetail)
+                    Log.i(LOG_TAG, newSession.diagnosticDetail)
                     if (newSession.supportsPlaybackControl) {
                         updateNotification(
                             "正在投送到 $rendererNames · ${if (newSession.receiverPaused) "已暂停" else "播放中"}",
@@ -387,6 +403,13 @@ class CastService : Service() {
                 operationError = operationError,
                 lastRequestId = requestId
                     ?: (CastStateStore.status.value as? CastStatus.Streaming)?.lastRequestId,
+                startedAtElapsedMs = sessionStartedAtElapsedMs,
+                protocolLabel = active.protocolLabel,
+                codecLabel = active.codecLabel,
+                mediaEncrypted = active.mediaEncrypted,
+                bufferedMs = active.bufferedMilliseconds,
+                receiverLatencyMs = active.receiverLatencyMs,
+                overruns = active.overruns,
             ),
         )
     }
@@ -530,7 +553,16 @@ class CastService : Service() {
         getParcelableExtra(EXTRA_PROJECTION_DATA)
     }
 
+    private fun isMiPlayPortReachable(host: String): Boolean = runCatching {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, MIPLAY_CONTROL_PORT), MIPLAY_PROBE_TIMEOUT_MS)
+        }
+        true
+    }.getOrDefault(false)
+
     companion object {
+        private const val MIPLAY_CONTROL_PORT = 8899
+        private const val MIPLAY_PROBE_TIMEOUT_MS = 350
         private const val ACTION_START = "com.suitius.dlnacast.action.START"
         private const val ACTION_ROOT_START = "com.suitius.dlnacast.action.ROOT_START"
         private const val ACTION_STOP = "com.suitius.dlnacast.action.STOP"
@@ -544,13 +576,10 @@ class CastService : Service() {
         const val EXTRA_REQUEST_ID = "request_id"
         private const val EXTRA_CAPTURE_UID = "capture_uid"
         private const val EXTRA_CHANNEL_ROUTE = "channel_route"
-        private const val EXTRA_PLAYBACK_DELAY_MICROSECONDS = "playback_delay_microseconds"
         private const val NO_CAPTURE_UID = -1
         private const val NO_RECEIVER_INDEX = -1
         private const val MAX_MIPLAY_RECEIVERS = 63
         private const val MAX_DLNA_RECEIVERS = 1
-        private const val DEFAULT_PLAYBACK_DELAY_MICROSECONDS = 1_000_000
-        private const val MAXIMUM_PLAYBACK_DELAY_MICROSECONDS = 2_000_000
         private const val EXTRA_PROJECTION_RESULT_CODE = "projection_result_code"
         private const val EXTRA_PROJECTION_DATA = "projection_data"
         private const val EXTRA_ROOT_CAPTURE = "root_capture"
@@ -565,6 +594,7 @@ class CastService : Service() {
         private const val EXTRA_SINGLE_RENDERER_ID = "single_renderer_id"
         private const val EXTRA_SINGLE_RENDERER_NAME = "single_renderer_name"
         private const val EXTRA_SINGLE_RENDERER_HOST = "single_renderer_host"
+        private const val EXTRA_SINGLE_CHANNEL_ROUTE = "single_channel_route"
         private const val CHANNEL_ID = "cast-session"
         private const val NOTIFICATION_ID = 1001
         private const val LOG_TAG = "DLNACast.Cast"
@@ -577,7 +607,6 @@ class CastService : Service() {
             projectionData: Intent,
             captureUid: Int? = null,
             channelRoutes: List<AudioChannelRoute> = List(renderers.size) { AudioChannelRoute.Stereo },
-            playbackDelayMicroseconds: Int = DEFAULT_PLAYBACK_DELAY_MICROSECONDS,
         ) = Intent(context, CastService::class.java).apply {
             require(renderers.isNotEmpty()) { "至少选择一台音箱" }
             require(renderers.size <= if (protocol == CastProtocol.MIPLAY) MAX_MIPLAY_RECEIVERS else MAX_DLNA_RECEIVERS) {
@@ -603,10 +632,6 @@ class CastService : Service() {
             putExtra(EXTRA_PROTOCOL, protocol.name)
             captureUid?.let { putExtra(EXTRA_CAPTURE_UID, it) }
             putStringArrayListExtra(EXTRA_CHANNEL_ROUTE, ArrayList(channelRoutes.map { it.name }))
-            putExtra(
-                EXTRA_PLAYBACK_DELAY_MICROSECONDS,
-                playbackDelayMicroseconds.coerceIn(0, MAXIMUM_PLAYBACK_DELAY_MICROSECONDS),
-            )
         }
 
         fun rootStartIntent(
@@ -614,7 +639,6 @@ class CastService : Service() {
             renderers: List<DlnaRenderer>,
             protocol: CastProtocol = CastProtocol.MIPLAY,
             channelRoutes: List<AudioChannelRoute> = List(renderers.size) { AudioChannelRoute.Stereo },
-            playbackDelayMicroseconds: Int = DEFAULT_PLAYBACK_DELAY_MICROSECONDS,
         ) = Intent(context, CastService::class.java).apply {
             require(renderers.isNotEmpty()) { "至少选择一台音箱" }
             require(renderers.size <= if (protocol == CastProtocol.MIPLAY) MAX_MIPLAY_RECEIVERS else MAX_DLNA_RECEIVERS) {
@@ -638,10 +662,6 @@ class CastService : Service() {
             )
             putExtra(EXTRA_PROTOCOL, protocol.name)
             putStringArrayListExtra(EXTRA_CHANNEL_ROUTE, ArrayList(channelRoutes.map { it.name }))
-            putExtra(
-                EXTRA_PLAYBACK_DELAY_MICROSECONDS,
-                playbackDelayMicroseconds.coerceIn(0, MAXIMUM_PLAYBACK_DELAY_MICROSECONDS),
-            )
         }
 
         fun stopIntent(context: Context) = Intent(context, CastService::class.java).apply { action = ACTION_STOP }
@@ -673,12 +693,14 @@ class CastService : Service() {
             context: Context,
             renderer: DlnaRenderer,
             requestId: String = UUID.randomUUID().toString(),
+            channelRoute: AudioChannelRoute? = null,
         ) =
             Intent(context, CastService::class.java).apply {
                 action = ACTION_ADD_RENDERER
                 putExtra(EXTRA_SINGLE_RENDERER_ID, renderer.id)
                 putExtra(EXTRA_SINGLE_RENDERER_NAME, renderer.name)
                 putExtra(EXTRA_SINGLE_RENDERER_HOST, renderer.host)
+                channelRoute?.let { putExtra(EXTRA_SINGLE_CHANNEL_ROUTE, it.name) }
                 putExtra(EXTRA_REQUEST_ID, requestId)
             }
 

@@ -23,7 +23,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -35,6 +34,7 @@ import dev.liquidglass.GlassTab
 import dev.liquidglass.GlassTabBar
 import dev.liquidglass.GlassTabBarDefaults
 import dev.liquidglass.GlassTabBarPreset
+import dev.liquidglass.LiquidGlassAppearance
 import dev.liquidglass.backdrop.Backdrop
 import dev.liquidglass.ios27.LocalIos27PageColors
 import kotlin.math.roundToInt
@@ -67,7 +67,11 @@ fun TemplateTabBar(
     }
     val colors = LocalIos27PageColors.current
     val dark = !isLightTheme
-    val surfaceColor = (if (dark) Color(0xFF121212) else Color.White).copy(alpha = 0.63f)
+    val surfaceColor = LiquidGlassAppearance.resolveTabBarSurfaceColor(
+        standard = LocalAppAppearance.current.material.toGlassStandard(),
+        tintLevel = LocalAppAppearance.current.tintLevel,
+        dark = dark,
+    )
     val labels = AppTab.entries.map { it.label }
     val actionLabel = "刷新"
     GlassTabBar(

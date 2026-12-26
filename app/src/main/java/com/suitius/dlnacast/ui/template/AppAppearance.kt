@@ -1,6 +1,7 @@
 package com.suitius.dlnacast.ui.template
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.ColorDrawable
 import androidx.activity.ComponentActivity
@@ -21,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -33,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.liquidglass.GlassStandard
 import dev.liquidglass.GlassTheme
+import dev.liquidglass.LiquidGlassAppearance
 import dev.liquidglass.coloros17.ColorOs17SettingsComponents
 import dev.liquidglass.coui.CouiNativeTheme
 import dev.liquidglass.coui.CouiSessionState
@@ -63,24 +66,40 @@ enum class MaterialStyle(val key: String, val title: String) {
 object AppearancePreferences {
     private const val PREF_APPEARANCE = "appearance"
     private const val KEY_MATERIAL = "app_material"
+    private const val KEY_TINT_LEVEL = "liquid_glass_tint_level"
 
-    fun material(context: Context): MaterialStyle {
-        val prefs = context.getSharedPreferences(PREF_APPEARANCE, Context.MODE_PRIVATE)
-        return MaterialStyle.fromKey(prefs.getString(KEY_MATERIAL, null))
-    }
+    fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREF_APPEARANCE, Context.MODE_PRIVATE)
+
+    fun material(context: Context): MaterialStyle =
+        MaterialStyle.fromKey(prefs(context).getString(KEY_MATERIAL, null))
 
     fun setMaterial(context: Context, style: MaterialStyle) {
-        context.getSharedPreferences(PREF_APPEARANCE, Context.MODE_PRIVATE)
-            .edit()
+        prefs(context).edit()
             .putString(KEY_MATERIAL, style.key)
             .apply()
     }
+
+    fun tintLevel(context: Context): Float =
+        prefs(context).getFloat(KEY_TINT_LEVEL, LiquidGlassAppearance.DEFAULT_TINT_LEVEL)
+            .coerceIn(0f, 1f)
+
+    fun setTintLevel(context: Context, level: Float) {
+        prefs(context).edit()
+            .putFloat(KEY_TINT_LEVEL, level.coerceIn(0f, 1f))
+            .apply()
+    }
+
+    fun isMaterialKey(key: String?): Boolean = key == KEY_MATERIAL
+    fun isTintLevelKey(key: String?): Boolean = key == KEY_TINT_LEVEL
 }
 
 data class AppAppearanceState(
     val material: MaterialStyle,
     val native: ColorOs17SettingsComponents?,
     val onMaterialChange: (MaterialStyle) -> Unit,
+    val tintLevel: Float = LiquidGlassAppearance.DEFAULT_TINT_LEVEL,
+    val onTintLevelChange: (Float) -> Unit = {},
 ) {
     val liquidGlass: Boolean get() = material != MaterialStyle.COLOR_OS_17
 }
@@ -99,6 +118,20 @@ val AppListTypography = Ios27ListTypography(
 fun AppAppearanceHost(activity: ComponentActivity, content: @Composable () -> Unit) {
     val pageState = rememberSaveableStateHolder()
     var material by remember { mutableStateOf(AppearancePreferences.material(activity)) }
+    var tintLevel by remember { mutableFloatStateOf(AppearancePreferences.tintLevel(activity)) }
+    DisposableEffect(activity) {
+        val prefs = AppearancePreferences.prefs(activity)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when {
+                AppearancePreferences.isMaterialKey(key) ->
+                    material = AppearancePreferences.material(activity)
+                AppearancePreferences.isTintLevelKey(key) ->
+                    tintLevel = AppearancePreferences.tintLevel(activity)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
     val dark = isSystemInDarkTheme()
     val liquidGlass = material != MaterialStyle.COLOR_OS_17
     var hasShownContent by remember { mutableStateOf(liquidGlass) }
@@ -106,10 +139,15 @@ fun AppAppearanceHost(activity: ComponentActivity, content: @Composable () -> Un
         AppearancePreferences.setMaterial(activity, next)
         material = next
     }
+    val changeTintLevel: (Float) -> Unit = { next ->
+        val clamped = next.coerceIn(0f, 1f)
+        AppearancePreferences.setTintLevel(activity, clamped)
+        tintLevel = clamped
+    }
     if (liquidGlass) {
         hasShownContent = true
         CompositionLocalProvider(
-            LocalAppAppearance provides AppAppearanceState(material, null, changeMaterial),
+            LocalAppAppearance provides AppAppearanceState(material, null, changeMaterial, tintLevel, changeTintLevel),
             LocalCouiSessionState provides CouiSessionState.Loading,
         ) {
             pageState.SaveableStateProvider("root") { content() }
@@ -122,7 +160,7 @@ fun AppAppearanceHost(activity: ComponentActivity, content: @Composable () -> Un
             val showContent = activeSession != null || (failure == null && hasShownContent)
             if (showContent) hasShownContent = true
             CompositionLocalProvider(
-                LocalAppAppearance provides AppAppearanceState(material, activeSession, changeMaterial),
+                LocalAppAppearance provides AppAppearanceState(material, activeSession, changeMaterial, tintLevel, changeTintLevel),
             ) {
                 if (showContent) {
                     pageState.SaveableStateProvider("root") { content() }

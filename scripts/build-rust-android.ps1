@@ -74,6 +74,7 @@ foreach ($t in $targets) {
     }
     Write-Host "Building miplay-core for $($t.Triple) ($($t.Abi))..."
     Set-Item -Path "Env:$($t.EnvKey)" -Value $t.Linker
+    $env:RUSTFLAGS = '-C link-arg=-Wl,-soname,libmiplay_core.so -C link-arg=-Wl,-z,max-page-size=16384'
     cargo build --manifest-path $manifestPath -p miplay-core --release --target $t.Triple
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed for $($t.Triple) with exit code $LASTEXITCODE"

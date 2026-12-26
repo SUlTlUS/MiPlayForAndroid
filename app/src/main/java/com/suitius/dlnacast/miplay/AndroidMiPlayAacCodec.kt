@@ -55,7 +55,8 @@ internal class AndroidMiPlayAacCodec : MiPlayAacCodec {
             val buffer = codec.getOutputBuffer(index) ?: error("AAC output buffer is unavailable")
             buffer.position(bufferInfo.offset)
             buffer.limit(bufferInfo.offset + bufferInfo.size)
-            return EncodedAccessUnit(ByteArray(bufferInfo.size).also(buffer::get), bufferInfo.presentationTimeUs)
+            val raw = ByteArray(bufferInfo.size).also(buffer::get)
+            return EncodedAccessUnit(wrapAacLcAdts48kStereo(raw), bufferInfo.presentationTimeUs)
         } finally {
             codec.releaseOutputBuffer(index, false)
         }
@@ -68,4 +69,21 @@ internal class AndroidMiPlayAacCodec : MiPlayAacCodec {
     }
 
     private companion object { const val LOG_TAG = "DLNACast.MiPlay" }
+}
+
+internal fun wrapAacLcAdts48kStereo(rawAac: ByteArray): ByteArray {
+    if (rawAac.size >= 7 && rawAac[0] == 0xFF.toByte() && (rawAac[1].toInt() and 0xF6) == 0xF0) {
+        return rawAac
+    }
+    val frameLength = rawAac.size + 7
+    val out = ByteArray(frameLength)
+    out[0] = 0xFF.toByte()
+    out[1] = 0xF1.toByte()
+    out[2] = 0x4C.toByte() // profile=1 (AAC-LC), freqIdx=3 (48 kHz), chanConfig high bit=0
+    out[3] = (0x80 or ((frameLength shr 11) and 0x03)).toByte() // chanConfig=2 (stereo)
+    out[4] = ((frameLength shr 3) and 0xFF).toByte()
+    out[5] = (((frameLength and 0x07) shl 5) or 0x1F).toByte()
+    out[6] = 0xFC.toByte()
+    rawAac.copyInto(out, destinationOffset = 7)
+    return out
 }

@@ -39,6 +39,10 @@
             android:name=".SystemUiSettingsActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".LiquidGlassAppearanceActivity"
+            android:exported="false" />
+
         <service
             android:name=".service.CastService"
             android:exported="false"
