@@ -7,6 +7,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Android%2013%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
 ![Stack](https://img.shields.io/badge/Built%20with-Kotlin%20%C2%B7%20Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![Core](https://img.shields.io/badge/Core-MiPlayCore%20(Rust)-DEA584?style=flat-square&logo=rust)
+![UI](https://img.shields.io/badge/UI-LiquidGlassUI-0A84FF?style=flat-square)
 ![LSPosed](https://img.shields.io/badge/LSPosed-SystemUI%20Ready-555555?style=flat-square)
 ![License](https://img.shields.io/badge/License-MITNC--1.1-lightgrey?style=flat-square)
 
@@ -20,7 +21,7 @@
 
 **MiPlayForAndroid** 是面向 Android 13 及以上系统的局域网音频投送客户端，默认支持小米妙播（MiPlay）低延迟投送，同时保留 DLNA 兼容模式以适配普通网络音箱。
 
-项目已通过 Git 子模块（`rust/`）引入跨平台纯 Rust 内核 [MiPlayCore](https://github.com/SUlTlUS/MiPlayCore)，与 Windows 端共享同一套演进中的协议内核，并提供可选的系统媒体输出面板（SystemUI）集成体验。
+项目已通过 Git 子模块引入跨平台纯 Rust 内核 [MiPlayCore](https://github.com/SUlTlUS/MiPlayCore)（`rust/`）与液态玻璃组件库 [LiquidGlassUI](https://github.com/SUlTlUS/LiquidGlassUI)（`LiquidGlassUI/`），与 Windows 端共享同一套协议内核，并提供可选的系统媒体输出面板（SystemUI）集成体验。
 
 > 本项目为社区独立开发的开源项目，与小米公司无隶属或背书关系。
 
@@ -76,7 +77,7 @@
 
 ### 克隆仓库
 
-克隆时请一并拉取子模块（[MiPlayCore](https://github.com/SUlTlUS/MiPlayCore)）：
+克隆时请一并拉取子模块（[MiPlayCore](https://github.com/SUlTlUS/MiPlayCore) 与 [LiquidGlassUI](https://github.com/SUlTlUS/LiquidGlassUI)）：
 
 ```powershell
 git clone --recursive https://github.com/SUlTlUS/MiPlayForAndroid.git

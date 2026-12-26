@@ -2,3 +2,6 @@
 	path = rust
 	url = https://github.com/SUlTlUS/MiPlayCore.git
 	branch = main
+[submodule "LiquidGlassUI"]
+	path = LiquidGlassUI
+	url = https://github.com/SUlTlUS/LiquidGlassUI.git
