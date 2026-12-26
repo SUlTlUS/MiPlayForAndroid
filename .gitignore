@@ -1,0 +1,15 @@
+/.gradle/
+/local.properties
+/**/build/
+/.idea/
+*.iml
+
+# Local caches & logs
+.gradle/
+.kotlin/
+build/
+app/build/
+artifacts/
+local.properties
+*.log
+.tmp-systemui/
