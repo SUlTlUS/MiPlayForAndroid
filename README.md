@@ -1,66 +1,115 @@
-# MiPlay Cast Android
+<div align="center">
 
-[Android MiPlay 投送协议完整移植计划](../docs/android-miplay-full-port-plan.md)
+# MiPlayForAndroid
 
-这是 Windows 版的 Android 移植工程。应用默认走 MiPlay，DLNA 作为兼容模式保留。
+**把 Android 设备上正在播放的声音，无线投送到局域网音箱**
 
-## 已完成
+![Platform](https://img.shields.io/badge/Platform-Android%2013%2B-3DDC84?style=flat-square&logo=android&logoColor=white)
+![Stack](https://img.shields.io/badge/Built%20with-Kotlin%20%C2%B7%20Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
+![Core](https://img.shields.io/badge/Core-MiPlayCore%20(Rust)-DEA584?style=flat-square&logo=rust)
+![LSPosed](https://img.shields.io/badge/LSPosed-SystemUI%20Ready-555555?style=flat-square)
+![License](https://img.shields.io/badge/License-MITNC--1.1-lightgrey?style=flat-square)
 
-- 同时发送 MiPlay `_mi-connect._udp.local` / `_lyra-mdns._udp.local` mDNS 和 DLNA SSDP 查询；纯 MiPlay 音箱不再依赖 DLNA 描述才能出现
-- 按 Windows 端已经验证的 Legacy S12 顺序连接 8899，完成安全挑战、设备信息、播放源和 Open 控制
-- 在手机上提供反向 RTSP、辅助连接、音频连接和 40 字节 UDP 时钟同步
-- 使用 Android MediaCodec 编码 48 kHz 双声道 AAC-LC，并按既有实现封装为 ADTS、MPEG-TS、RTP 和 MiPlay TCP 帧
-- 保留抓包得到的首包突发、21.333 ms 稳态节奏、90 kHz 时间戳和 PAT/PMT 刷新位置
-- 读取设备描述并解析 AVTransport、RenderingControl 和 ConnectionManager 地址
-- 使用 Android 10 起提供的 AudioPlaybackCapture 捕获 48 kHz、16 位、立体声播放音频
-- 可捕获全部可录制媒体，也可按应用 UID 只捕获一个应用；DRM、通话或主动禁止捕获的应用仍会保持静音
-- MiPlay 组会话支持动态加入和退出；共享一条 AAC/PTS 时间线，成员各自维护发送队列和封包状态。协议上限为 63 台，真实可用数量仍需按设备和网络验收
-- 支持 0–2000 ms MiPlay 时间偏移、暂停/继续、停止、总音量和每台音箱独立音量，控制项同时出现在应用和前台服务通知中
-- 协议、音源、音箱、声道路由和播放延迟会在本机保存
-- DLNA 模式在手机上启动 PCM/WAV HTTP 直播，并通过 UPnP `SetAVTransportURI`、`Play`、`Stop` 控制音箱
-- 使用前台服务维持投送，通知栏可以暂停、继续和停止
-- 适配浅色、深色主题以及手机/平板宽度
+[简介](#简介) · [核心特性](#核心特性) · [功能状态与实机验证](#功能状态与实机验证) · [系统限制与使用模式](#系统限制与使用模式) · [从源码构建](#从源码构建) · [生态项目](#miplay-生态项目)
 
-## 系统限制
+</div>
 
-Android 不允许应用无条件录制所有系统声音。每次投送都要由用户确认系统捕获授权，并授予录音权限。只能捕获用途为媒体、游戏或未知，且播放应用允许被捕获的音频；DRM 内容、通话、通知以及主动禁止捕获的应用会是静音。
+---
 
-当前实际播放入口与 Windows 版相同，使用已经在 LX06 上验证的 legacy-clear 8899/WFD 路径。仓库里的现代 SafetyAuth/S12、Continuity Binder 取证代码并不是 Windows 主界面当前使用的可播放传输，因此 Android 端没有把这些静态探针伪装成播放功能。
+## 简介
 
-Windows 的声学延迟按钮会主动向音箱播放探测声。Android 版已删除自动启动测试音，本版本不会在开始投送时插入任何测试信号；延迟只提供手动时间偏移设置。Windows 的本地扬声器静音依赖 Windows 音频策略，Android 的公开 AudioPlaybackCapture API不能替其他应用静音本机输出。
+**MiPlayForAndroid** 是面向 Android 13 及以上系统的局域网音频投送客户端，默认支持小米妙播（MiPlay）低延迟投送，同时保留 DLNA 兼容模式以适配普通网络音箱。
 
-## SystemUI 投送设置
+项目已通过 Git 子模块（`rust/`）引入跨平台纯 Rust 内核 [MiPlayCore](https://github.com/SUlTlUS/MiPlayCore)，与 Windows 端共享同一套演进中的协议内核，并提供可选的系统媒体输出面板（SystemUI）集成体验。
 
-在应用首页右上角打开“设置”，可以配置从系统媒体输出面板发起的 MiPlay 投送：
+> 本项目为社区独立开发的开源项目，与小米公司无隶属或背书关系。
 
-- 显示音箱：关闭后不再搜索或连接新音箱，已连接的音箱仍保留音量和停止操作。
-- 缓冲延迟：0–2000 ms，默认 1000 ms。这是发送端时间偏移，不是实测播放延迟。
-- 声道输出：原始立体声、仅左声道、仅右声道。各音箱使用相同输出；分别播放左右声道仍在主界面的立体声拆分中配置。
-- 模块与 Root：查看投送状态、作用域说明，并手动请求 Root 重启 SystemUI。重启前会二次确认。
+## 核心特性
 
-这些参数与主界面分别保存。开关不需要重启，音频参数在下次新建投送时生效；向正在投送的会话加入第二台音箱时，沿用该会话的参数。
+- **自动发现与双模式支持**：局域网内自动搜索小米音箱与 DLNA 网络音箱；默认使用小米妙播（MiPlay），也可按需使用 DLNA 兼容模式。
+- **整机媒体与应用级投送**：既可投送全部允许录制的媒体声音，也可选择仅投送单个指定应用的声音。
+- **多音箱动态增减与立体声拆分**：投送过程中可随时勾选或取消音箱，动态加入或退出当前播放组；支持开启左右声道立体声拆分。
+- **便捷的播放与音量控制**：支持暂停/继续、停止、总音量与单台音箱独立音量调节，控制项同步显示在应用内与前台服务通知栏。
+- **SystemUI 媒体面板集成（可选）**：配合 LSPosed 与 Root 权限，可在系统媒体输出面板直接发现并控制音箱，无需每次手动确认投送授权。
+- **现代界面适配**：基于 Jetpack Compose 构建，自适应浅色/深色主题及手机/平板屏幕尺寸。
+- **独立共享内核**：通过 `rust/` 子模块引入 [MiPlayCore](https://github.com/SUlTlUS/MiPlayCore)，为后续全面切换至统一内核做好准备。
 
-当前入口使用 Root Remote Submix 系统内录，不弹出 MediaProjection 授权框，也不支持按应用 UID 筛选。首次使用需要在 Root 管理器中允许本应用。首次启用 LSPosed 模块或更新 APK 后，需要重新加载“系统界面”作用域。
+## 功能状态与实机验证
 
-## 构建
+> **状态说明**
+> - ✅ **已实机验证**：已在真实设备与日常使用环境中验证通过
+> - 🧪 **已实现（待更多实机验证）**：已完成开发与单元测试，仍需在更多机型与音箱固件上收集实测反馈
+> - 🚧 **迁移中**：已引入仓库并持续推进与客户端的完整接入
 
-在 `android` 目录运行：
+| 功能模块 | 状态 | 说明 |
+| --- | :---: | --- |
+| 局域网音箱自动发现 | ✅ | 支持同时发现小米音箱与 DLNA 音箱 |
+| 单台小米音箱 MiPlay 投送 | ✅ | 已在小米音箱 LX06 上验证可稳定发声 |
+| 播放控制与音量调节 | ✅ | 支持暂停/继续、停止、总音量及单音箱独立音量，含通知栏控制 |
+| 全部媒体与单应用声音投送 | 🧪 | 实际可录制范围受 Android 系统与应用权限策略限制 |
+| 多音箱动态加入/退出与立体声拆分 | 🧪 | 支持会话内动态管理，真实可用数量与同步表现视网络与设备而定 |
+| DLNA 兼容模式 | 🧪 | 已实现基础投送与控制，兼容面视具体音箱而定 |
+| SystemUI 媒体面板集成（LSPosed + Root） | 🧪 | 支持开关、缓冲延迟与声道设置，重启 SystemUI 后生效 |
+| 统一 Rust 内核接入（`MiPlayCore`） | 🚧 | 已作为 `rust/` 子模块引入，逐步替换旧有实现 |
+
+### 已验证设备
+
+| 设备型号 | 投送方式 | 验证结果 |
+| --- | --- | :---: |
+| 小米音箱（LX06） | MiPlay（单音箱） | ✅ 正常发声、控制稳定 |
+
+*欢迎在 Issue 中反馈你的手机系统版本、音箱型号、固件版本与实测体验，帮助完善兼容列表。*
+
+## 系统限制与使用模式
+
+- **普通模式（免 Root）**：受 Android 系统安全策略限制，每次发起投送均需确认系统音频捕获授权并授予录音权限；只能捕获允许被录制的媒体、游戏类声音，受保护的 DRM 内容、通话、通知以及主动禁止捕获的应用会保持静音。同时，系统公开接口无法替其他应用静音本机扬声器。
+- **SystemUI 集成模式（可选，需 LSPosed + Root）**：启用模块并授予 Root 权限后，可直接从系统媒体输出面板发起全系统声音投送，不弹出常规捕获授权框（不支持按单个应用筛选）。首次启用模块或更新应用后，需重新加载“系统界面”作用域。
+- **测试音说明**：应用不会在开始投送时自动播放任何声学探测音；如需微调同步感，可在设置中手动调节缓冲延迟。
+
+## 从源码构建
+
+### 环境要求
+
+- Android 13（API 33）或更高版本设备，与音箱处于同一局域网（关闭访客网络 / AP 隔离）
+- JDK 21、Android SDK（含构建工具）
+- （可选）Rust 工具链，用于构建与测试 `rust/` 子模块
+
+### 克隆仓库
+
+克隆时请一并拉取子模块（[MiPlayCore](https://github.com/SUlTlUS/MiPlayCore)）：
+
+```powershell
+git clone --recursive https://github.com/SUlTlUS/MiPlayForAndroid.git
+
+# 若此前未使用 --recursive 克隆：
+git submodule update --init --recursive
+```
+
+### 运行测试与构建 APK
 
 ```powershell
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 
-调试 APK 输出到 `app\build\outputs\apk\debug\app-debug.apk`。
+调试 APK 输出路径：`app\build\outputs\apk\debug\app-debug.apk`。
 
-## 真机验收
+### 隐私与说明
 
-1. 手机和音箱连接同一 Wi-Fi，关闭访客网络/AP 隔离。
-2. 安装 APK，选择一台或多台搜索到的音箱；需要左右声道拆分时再开启“立体声拆分”。
-3. 保持默认的 MiPlay，在“播放设备”中勾选音箱；应用会像 Windows 版一样立即进入投送流程，并依次请求录音和系统音频捕获授权。
-4. 投送后，暂停、停止、整组音量和单音箱音量都在“播放设备”区域操作。MiPlay 播放中勾选或取消音箱会在当前会话动态加入或移除，不重新申请系统音频捕获授权。
-5. 在支持被捕获的音乐或视频应用里播放内容。
-6. 确认状态依次经过 8899 初始化、反向 RTSP、辅助连接、音频连接和首个 AAC 单元。
-7. 状态里的 `PCM nonZero` 必须持续增加且 `peak` 大于 0；如果两项一直为 0，说明所选应用不允许 Android 捕获，不是 MiPlay 网络链路已坏。
-8. 实际听音并确认播放至少持续 30 秒，再验证暂停/继续和音量；回到应用或点击通知里的“停止”结束。
+- 音源、音箱选择、声道路由与延迟设置仅保存在本机。
+- 不保存原始音频内容，也不上传任何遥测数据。
 
-静态构建和单元测试会校验首个 MiPlay 媒体包与 Windows 端字节向量一致，但连接成功、`state=2` 或持续发送都不能代替实际听音。每次改动后仍要用真实音箱验收声音和延迟。
+## MiPlay 生态项目
+
+| 项目 | 简介 |
+| --- | --- |
+| [MiPlayCore](https://github.com/SUlTlUS/MiPlayCore) | 跨平台、零依赖的纯 Rust 投送协议内核 |
+| [MiPlayForWindows](https://github.com/SUlTlUS/MiPlayForWindows) | Windows 11 桌面端客户端 |
+| [MiPlayForAndroid](https://github.com/SUlTlUS/MiPlayForAndroid) | Android 伴随客户端（本仓库） |
+
+## 免责声明
+
+本项目仅供学习、研究与个人局域网音频投送使用，不保证对所有手机系统、音箱型号与固件版本的兼容性。项目内涉及的相关名称与商标归其各自所有者所有。
+
+## 许可证
+
+本项目基于 [MITNC-1.1（MIT + No Capture License）](LICENSE) 发布。请注意该许可证属于源码可用许可证（Source-Available），包含特定排除与限制条款，使用前请查阅完整许可文本。
