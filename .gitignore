@@ -13,3 +13,5 @@ artifacts/
 local.properties
 *.log
 .tmp-systemui/
+app/src/main/jniLibs/
+app/.cxx/

@@ -4,8 +4,8 @@ import android.content.Context
 import android.media.projection.MediaProjection
 import android.util.Log
 import com.suitius.dlnacast.audio.AudioChannelRoute
-import com.suitius.dlnacast.audio.PcmFrameBuffer
 import com.suitius.dlnacast.audio.PcmAudioCapture
+import com.suitius.dlnacast.audio.PcmFrameBuffer
 import com.suitius.dlnacast.audio.PlaybackAudioCapture
 import com.suitius.dlnacast.audio.RootPlaybackAudioCapture
 import com.suitius.dlnacast.audio.RoutedPcmOutput
@@ -16,31 +16,25 @@ import com.suitius.dlnacast.service.ReceiverConnectionState
 import com.suitius.dlnacast.service.ReceiverControlState
 import com.suitius.dlnacast.service.ReceiverVolumeCoordinator
 import com.suitius.dlnacast.service.ReceiverVolumeDispatch
-import java.io.BufferedOutputStream
-import java.net.DatagramSocket
-import java.net.ServerSocket
-import java.net.Socket
-import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.withTimeout
 
 class MiPlayCastSession(
     context: Context,
@@ -64,13 +58,9 @@ class MiPlayCastSession(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sourceFrames = PcmFrameBuffer(
-        MiPlayAudioPipeline.PCM_BUFFER_FRAMES, PcmFrameBuffer.MIPLAY_FRAME_BYTES,
+        MiPlayAudioPipeline.PCM_BUFFER_FRAMES,
+        PcmFrameBuffer.MIPLAY_FRAME_BYTES,
     )
-    private val buffersByRoute = channelRoutes.distinct().associateWith {
-        PcmFrameBuffer(MiPlayAudioPipeline.PCM_BUFFER_FRAMES,
-            PcmFrameBuffer.MIPLAY_FRAME_BYTES, preserveFrameSequence = true)
-    }
-    private val diagnosticFrames = sourceFrames
     private val capture: PcmAudioCapture = if (rootCapture) {
         RootPlaybackAudioCapture(
             context = context,
@@ -85,25 +75,21 @@ class MiPlayCastSession(
             matchingUid = matchingUid,
         )
     }
+
     private val closed = AtomicBoolean(false)
-    private val accessUnits = AtomicLong(0)
-    private val rtpFrames = AtomicLong(0)
-    private val wireBytes = AtomicLong(0)
-    private val lastAacBytes = AtomicLong(0)
-    private val maximumSendSkewMicroseconds = AtomicLong(0)
     private val receivers = CopyOnWriteArrayList<ReceiverConnection>()
-    private val sharedTimeOffset = MiPlaySharedTimeOffsetState()
-    private val sharedMedia = MiPlaySharedMediaBroadcaster(MAX_RECEIVERS)
-    private val sharedSendCompletion = MiPlaySharedSendCompletionCoordinator(MAX_RECEIVERS)
-    private val outputTimeline = MiPlaySharedOutputTimeline()
-    private val firstMedia = CompletableDeferred<Unit>()
+    private val aacPipelines = ConcurrentHashMap<AudioChannelRoute, AacRoutePipeline>()
+    private val aacPipelineLock = Any()
     private val volumeCoordinator = ReceiverVolumeCoordinator(sessionId)
     @Volatile private var failure: String? = null
-    private val encoders = mutableMapOf<AudioChannelRoute, MiPlayAacEncoder>()
-    private var mediaJob: Job? = null
+    @Volatile private var streamingStarted = false
     private var pcmJob: Job? = null
 
-    override val bufferedMilliseconds: Int get() = buffersByRoute.values.maxOf { it.bufferedMilliseconds }
+    override val bufferedMilliseconds: Int
+        get() = maxOf(
+            sourceFrames.bufferedMilliseconds,
+            aacPipelines.values.maxOfOrNull { it.buffer.bufferedMilliseconds } ?: 0,
+        )
     override val overruns: Long get() = sourceFrames.overruns
     override val supportsPlaybackControl: Boolean get() = true
     override val supportsCaptureSwitch: Boolean get() = capture.supportsUidFilter
@@ -123,7 +109,7 @@ class MiPlayCastSession(
                 val connected = receiver.connectionState == ReceiverConnectionState.CONNECTED
                 ReceiverControlState(
                     name = receiver.renderer.name,
-                    paused = connected && receiver.isControlReady && receiver.control.receiverPaused,
+                    paused = connected && (receiver.engine?.isPaused() == true),
                     volume = volume?.confirmedVolume?.takeIf { connected },
                     rendererId = receiver.renderer.id,
                     rendererHost = receiver.renderer.host,
@@ -137,40 +123,45 @@ class MiPlayCastSession(
 
     override val streamDetail: String
         get() {
-            val states = receivers.joinToString(" · ") { "${it.renderer.name}: ${it.receiverState}" }
-            return "MiPlay ${receivers.size} 台 · AAC ${lastAacBytes.get()} B/AU · AU ${accessUnits.get()} · " +
-                "RTP ${rtpFrames.get()} · ${wireBytes.get()} B · 同步偏差≤${maximumSendSkewMicroseconds.get()} µs · " +
-                "PCM nonZero ${diagnosticFrames.nonZeroSampleCount}/${diagnosticFrames.sampleCount} · " +
-                "peak ${"%.4f".format(diagnosticFrames.peakNormalized)} · " +
-                "PCM drop ${sourceFrames.overruns}/empty ${sourceFrames.underruns} · $states"
+            var totalAu = 0L
+            var totalRtp = 0L
+            var totalWire = 0L
+            val parts = receivers.map { receiver ->
+                val stats = receiver.cachedStats
+                if (stats != null) {
+                    totalAu += stats.accessUnits
+                    totalRtp += stats.rtpFrames
+                    totalWire += stats.wireBytes
+                    val proto = if (stats.negotiatedUseV2) "V2" else "V1"
+                    val codec = when (stats.negotiatedEncodeType) {
+                        MiPlayAudioEncodeType.Lpcm -> "LPCM"
+                        MiPlayAudioEncodeType.AacEld -> "AAC-ELD"
+                        else -> "AAC"
+                    }
+                    val enc = if (stats.mediaEncrypted) "加密" else "明文"
+                    val latency = if (stats.receiverLatencyMs > 0) " 延迟${stats.receiverLatencyMs}ms" else ""
+                    val buf = if (stats.recommendedBufferMs > 0) " 缓冲${stats.recommendedBufferMs}ms" else ""
+                    "${receiver.renderer.name}: $proto/$codec/$enc$latency$buf"
+                } else {
+                    "${receiver.renderer.name}: ${receiver.receiverState}"
+                }
+            }
+            return "MiPlay (Rust) ${receivers.size} 台 · AU $totalAu · RTP $totalRtp · $totalWire B · " +
+                "PCM nonZero ${sourceFrames.nonZeroSampleCount}/${sourceFrames.sampleCount} · " +
+                "peak ${"%.4f".format(sourceFrames.peakNormalized)} · " +
+                "drop ${sourceFrames.overruns}/empty ${sourceFrames.underruns} · ${parts.joinToString(" · ")}"
         }
 
     override suspend fun start() {
         check(!closed.get()) { "MiPlay session is closed" }
-        phaseReport("启动 Android 系统音频捕获与共享 AAC 编码器")
+        check(MiPlayRustCore.isAvailable) {
+            "未能加载 Rust MiPlayCore 原生库（libmiplay_core.so / libmiplay_jni.so）"
+        }
+        phaseReport("启动 Android 系统音频捕获与 Rust MiPlayCore 内核")
         capture.start()
-        buffersByRoute.forEach { (route, buffer) -> encoders[route] = MiPlayAacEncoder(buffer) }
-        pcmJob = scope.launch {
-            runCatching { fanOutPcm() }.onFailure {
-                if (!closed.get()) markFailure("PCM 共享供帧", it)
-            }
-        }
 
-        val startupMedia = CompletableDeferred<ArrayDeque<Map<AudioChannelRoute, EncodedAccessUnit>>>()
-        val timeOffsetBarrier = TimeOffsetBarrier(renderers.size, playbackDelayMicroseconds) {
-            // Windows fills a 14-AU runway before selecting TIME_OFFSET and the send origin.
-            startupMedia.complete(MiPlayAudioPipeline.prewarm { readSharedAccessUnits() })
-        }
         renderers.forEachIndexed { index, renderer ->
-            receivers += ReceiverConnection(
-                renderer,
-                channelRoutes[index],
-                timeOffsetProvider = {
-                    val value = timeOffsetBarrier.await()
-                    sharedTimeOffset.initialize(value)
-                    value
-                },
-            )
+            receivers += ReceiverConnection(renderer, channelRoutes[index])
         }
         coroutineScope {
             receivers.mapIndexed { index, receiver ->
@@ -181,20 +172,13 @@ class MiPlayCastSession(
             }.awaitAll()
         }
 
-        phaseReport("${receivers.size} 台 MiPlay 媒体链路已就绪，正在共享同一 AAC 时间线")
-        val runway = startupMedia.await()
-        mediaJob = scope.launch {
-            runCatching { sendMedia(runway) }
-                .onFailure { throwable ->
-                    if (!closed.get()) {
-                        markFailure("AAC 共享媒体发送", throwable)
-                        firstMedia.completeExceptionally(throwable)
-                    }
-                }
+        streamingStarted = true
+        pcmJob = scope.launch {
+            runCatching { fanOutPcm() }.onFailure {
+                if (!closed.get()) markFailure("Rust PCM 供帧", it)
+            }
         }
-        withTimeout(10_000) { firstMedia.await() }
-        receivers.forEach { it.receiverState = "等待 first-audiopcm/state" }
-        phaseReport("首个 MiPlay AAC 访问单元已同步发送到 ${receivers.size} 台音箱")
+        phaseReport("已通过 Rust MiPlayCore 开始向 ${receivers.size} 台音箱投送")
     }
 
     override suspend fun pauseReceiver() {
@@ -202,19 +186,25 @@ class MiPlayCastSession(
         coroutineScope {
             receivers.map { receiver ->
                 async(Dispatchers.IO) {
-                    receiver.control.pauseReceiver()
-                    receiver.receiverState = "暂停请求已发送"
+                    receiver.engine?.pause()
+                    receiver.receiverState = "已暂停"
                 }
             }.awaitAll()
         }
+        onStateChanged()
     }
 
     override suspend fun resumeReceiver() {
         check(receivers.isNotEmpty()) { "MiPlay 控制连接尚未就绪" }
         coroutineScope {
-            receivers.map { receiver -> async(Dispatchers.IO) { receiver.control.resumeReceiver() } }.awaitAll()
+            receivers.map { receiver ->
+                async(Dispatchers.IO) {
+                    receiver.engine?.resume()
+                    receiver.receiverState = "播放中"
+                }
+            }.awaitAll()
         }
-        receivers.forEach { it.receiverState = "继续请求已发送" }
+        onStateChanged()
     }
 
     override suspend fun setReceiverVolume(volume: Int, rendererId: String?) {
@@ -233,8 +223,6 @@ class MiPlayCastSession(
             }
             volumeCoordinator.requestGroup(volume)
         }
-        // requestGroup/requestDevice is synchronized, so every receiver observes the same
-        // pending snapshot before any of the independent socket commands starts.
         onStateChanged()
         supervisorScope {
             dispatches.map { dispatch ->
@@ -249,11 +237,11 @@ class MiPlayCastSession(
             check(receiver.connectionState == ReceiverConnectionState.CONNECTED) {
                 "目标 MiPlay 音箱已不再 CONNECTED"
             }
-            receiver.control.setReceiverVolume(dispatch.volume)
-            val acknowledged = receiver.control.receiverVolume
-                ?: error("MiPlay 音量 ACK 未返回可确认数值")
-            receiver.receiverState = "音量 $acknowledged"
-            val next = volumeCoordinator.acknowledge(dispatch, acknowledged)
+            val engine = receiver.engine ?: error("Rust MiPlay 引擎未就绪")
+            engine.setVolume(dispatch.volume)
+            val confirmed = engine.getVolume() ?: dispatch.volume
+            receiver.receiverState = "音量 $confirmed"
+            val next = volumeCoordinator.acknowledge(dispatch, confirmed)
             onStateChanged()
             for (nextDispatch in next) executeVolumeDispatch(nextDispatch)
         } catch (cancelled: CancellationException) {
@@ -271,16 +259,11 @@ class MiPlayCastSession(
         check(!closed.get()) { "MiPlay session is closed" }
         if (receivers.any { it.renderer.matchesIdentity(renderer) }) return
         check(receivers.size < MAX_RECEIVERS) { "MiPlay 音箱数量超过协议组上限" }
-        check(firstMedia.isCompleted) { "MiPlay 媒体时间线尚未开始，不能动态加入" }
+        check(streamingStarted) { "MiPlay 会话尚未开始，不能动态加入" }
         val route = receivers.firstOrNull()?.channelRoute
             ?: channelRoutes.firstOrNull()
             ?: AudioChannelRoute.Stereo
-        check(buffersByRoute.containsKey(route)) { "当前音频会话没有可供新音箱使用的声道路由" }
-        val receiver = ReceiverConnection(
-            renderer,
-            route,
-            timeOffsetProvider = { sharedTimeOffset.current() },
-        )
+        val receiver = ReceiverConnection(renderer, route)
         receivers += receiver
         onStateChanged()
         phaseReport("正在加入第 ${receivers.size} 台音箱：${renderer.name}")
@@ -290,6 +273,7 @@ class MiPlayCastSession(
         } catch (error: Throwable) {
             receivers.remove(receiver)
             receiver.close()
+            volumeCoordinator.unregister(receiver.volumeKey)
             onStateChanged()
             throw error
         }
@@ -310,75 +294,97 @@ class MiPlayCastSession(
         phaseReport(if (uid == null) "已切换为全部可捕获音频" else "已切换到应用 UID $uid")
     }
 
+    private fun ensureAacPipeline(route: AudioChannelRoute): AacRoutePipeline {
+        synchronized(aacPipelineLock) {
+            aacPipelines[route]?.let { return it }
+            val buffer = PcmFrameBuffer(
+                MiPlayAudioPipeline.PCM_BUFFER_FRAMES,
+                PcmFrameBuffer.MIPLAY_FRAME_BYTES,
+                preserveFrameSequence = true,
+            )
+            val encoder = MiPlayAacEncoder(buffer)
+            val job = scope.launch {
+                try {
+                    while (!closed.get() && isActive) {
+                        val au = encoder.nextAccessUnit()
+                        receivers.forEach { receiver ->
+                            if (receiver.channelRoute == route &&
+                                receiver.connectionState == ReceiverConnectionState.CONNECTED &&
+                                receiver.negotiatedEncodeType != MiPlayAudioEncodeType.Lpcm
+                            ) {
+                                receiver.engine?.pushAdts(au.bytes, au.presentationTimeUs)
+                            }
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    if (!closed.get()) markFailure("AAC 编码供帧", error)
+                }
+            }
+            return AacRoutePipeline(buffer, encoder, job).also { aacPipelines[route] = it }
+        }
+    }
+
     private fun fanOutPcm() {
         val cadence = MiPlayPcmCadence()
+        val lpcmSampleCounts = mutableMapOf<ReceiverConnection, Long>()
+        var statsTick = 0
         while (!closed.get() && scope.isActive) {
             waitUntil(cadence.nextDeadline(System.nanoTime()))
             if (closed.get()) return
-            // One capture clock and one underrun decision for both left/right routes.
-            val frame = sourceFrames.pollFrameOrSilence()
-            buffersByRoute.forEach { (route, buffer) -> buffer.offer(route.applyToStereoPcm16(frame)) }
-        }
-    }
+            val rawFrame = sourceFrames.pollFrameOrSilence()
+            val routedCache = mutableMapOf<AudioChannelRoute, ByteArray>()
+            fun frameFor(route: AudioChannelRoute): ByteArray =
+                routedCache.getOrPut(route) { route.applyToStereoPcm16(rawFrame) }
 
-    private fun readSharedAccessUnits(): Map<AudioChannelRoute, EncodedAccessUnit> =
-        channelRoutes.distinct().associateWith { route -> encoders.getValue(route).nextAccessUnit() }
-
-    private suspend fun sendMedia(runway: ArrayDeque<Map<AudioChannelRoute, EncodedAccessUnit>>) {
-        check(encoders.size == buffersByRoute.size) { "AAC encoders are not ready" }
-        val timelinePacketizers = channelRoutes.distinct()
-            .associateWith { MiPlayMediaPacketizer() }
-        val startedAt = System.nanoTime()
-        var sent = 0L
-        while (!closed.get() && scope.isActive) {
-            val accessUnitsByRoute = if (runway.isNotEmpty()) runway.removeFirst() else readSharedAccessUnits()
-            val sharedPresentationTimeUs = monotonicMicroseconds()
-            val outputTimestamp = outputTimeline.getTimestamp(sent, sharedPresentationTimeUs)
-            val packetizerSnapshots = accessUnitsByRoute.mapValues { (route, accessUnit) ->
-                val packetizer = timelinePacketizers.getValue(route)
-                val snapshot = packetizer.snapshot()
-                packetizer.packetize(accessUnit.bytes, sharedPresentationTimeUs, outputTimestamp)
-                snapshot
+            aacPipelines.forEach { (route, pipeline) ->
+                val hasAacReceiver = receivers.any {
+                    it.channelRoute == route &&
+                        it.connectionState == ReceiverConnectionState.CONNECTED &&
+                        it.negotiatedEncodeType != MiPlayAudioEncodeType.Lpcm
+                }
+                if (hasAacReceiver) {
+                    pipeline.buffer.offer(frameFor(route))
+                }
             }
-            accessUnitsByRoute.values.firstOrNull()?.let { lastAacBytes.set(it.bytes.size.toLong()) }
-            val frame = sharedMedia.publish(accessUnitsByRoute, packetizerSnapshots, outputTimestamp)
-            val completion = sharedSendCompletion.await(frame.accessUnitIndex)
-            maximumSendSkewMicroseconds.accumulateAndGet(completion.skewMicroseconds, ::maxOf)
-            outputTimeline.recoverAfterSend(
-                frame.accessUnitIndex,
-                completion.maximumCompletedMicroseconds,
-            )
-            accessUnits.incrementAndGet()
 
-            sent++
-            val dueNanos = (MiPlayStartupPacing.dueAfterMilliseconds(sent) * 1_000_000.0).toLong()
-            waitUntil(startedAt + dueNanos)
-        }
-    }
+            receivers.forEach { receiver ->
+                if (receiver.connectionState == ReceiverConnectionState.CONNECTED &&
+                    receiver.negotiatedEncodeType == MiPlayAudioEncodeType.Lpcm
+                ) {
+                    val sampleRate = receiver.negotiatedSampleRate.coerceAtLeast(1)
+                    val routed = frameFor(receiver.channelRoute)
+                    val sentSamples = lpcmSampleCounts.getOrDefault(receiver, 0L)
+                    val ptsUs = sentSamples * 1_000_000L / sampleRate.toLong()
+                    lpcmSampleCounts[receiver] = sentSamples + (routed.size / 4L)
+                    receiver.engine?.pushPcm16(routed, sampleRate, ptsUs)
+                }
+            }
 
-    private fun sendReceiverMedia(receiver: ReceiverConnection) {
-        val subscription = receiver.mediaSubscription
-            ?: error("MiPlay media subscription is not ready")
-        val packetizer = MiPlayMediaPacketizer(subscription.initialPacketizerSnapshot)
-        while (!closed.get() && scope.isActive) {
-            val frame = subscription.take() ?: return
-            val accessUnit = frame.routeAccessUnits[receiver.channelRoute]
-                ?: error("MiPlay shared frame is missing ${receiver.channelRoute}")
-            val packetized = packetizer.packetize(
-                accessUnit.bytes,
-                accessUnit.presentationTimeUs,
-                frame.outputTimestamp,
-            )
-            packetized.wireFrames.forEach(receiver.audioOutput::write)
-            receiver.audioOutput.flush()
-            rtpFrames.addAndGet(packetized.wireFrames.size.toLong())
-            wireBytes.addAndGet(packetized.wireFrames.sumOf { it.size.toLong() })
-            sharedSendCompletion.complete(
-                subscription.participantId,
-                frame.accessUnitIndex,
-                monotonicMicroseconds(),
-            )
-            if (frame.accessUnitIndex == 0L) firstMedia.complete(Unit)
+            if (++statsTick >= STATS_POLL_FRAMES) {
+                statsTick = 0
+                var stateDirty = false
+                receivers.forEach { receiver ->
+                    val eng = receiver.engine ?: return@forEach
+                    val st = runCatching { eng.getStats() }.getOrNull() ?: return@forEach
+                    receiver.cachedStats = st
+                    if (receiver.connectionState == ReceiverConnectionState.CONNECTED) {
+                        eng.getVolume()?.let {
+                            volumeCoordinator.observeConfirmed(receiver.volumeKey, it)
+                        }
+                        if (st.state == MiPlayRustEngineState.Error || st.state == MiPlayRustEngineState.Stopped) {
+                            val detail = eng.lastError().ifBlank { st.state.name }
+                            receiver.connectionState = ReceiverConnectionState.ERROR
+                            receiver.error = detail
+                            receiver.receiverState = "已断开：$detail"
+                            volumeCoordinator.setConnected(receiver.volumeKey, false)
+                            stateDirty = true
+                        }
+                    }
+                }
+                if (stateDirty) onStateChanged()
+            }
         }
     }
 
@@ -411,18 +417,23 @@ class MiPlayCastSession(
         if (!closed.compareAndSet(false, true)) return
         receivers.forEach(ReceiverConnection::close)
         receivers.clear()
+        pcmJob?.cancel()
+        synchronized(aacPipelineLock) {
+            aacPipelines.values.forEach { pipeline ->
+                pipeline.job.cancel()
+                pipeline.buffer.close()
+                runCatching { pipeline.encoder.close() }
+            }
+            aacPipelines.clear()
+        }
         scope.cancel()
         sourceFrames.close()
-        buffersByRoute.values.forEach(PcmFrameBuffer::close)
-        encoders.values.forEach { encoder -> runCatching { encoder.close() } }
-        encoders.clear()
         runCatching { capture.close() }
     }
 
     private inner class ReceiverConnection(
         val renderer: DlnaRenderer,
         val channelRoute: AudioChannelRoute,
-        private val timeOffsetProvider: suspend () -> Long,
     ) : AutoCloseable {
         val volumeKey: String = renderer.volumeKey()
 
@@ -430,162 +441,112 @@ class MiPlayCastSession(
             volumeCoordinator.register(volumeKey, renderer.host)
         }
 
-        lateinit var control: MiPlayControlConnection
+        @Volatile var engine: MiPlayRustEngine? = null
             private set
-        val isControlReady: Boolean
-            get() = ::control.isInitialized
         @Volatile var connectionState = ReceiverConnectionState.CONNECTING
         @Volatile var error: String? = null
-        lateinit var audioOutput: BufferedOutputStream
-            private set
-        @Volatile var receiverState = "等待音箱"
-
-        private var reverseListener: ServerSocket? = null
-        private var timerSocket: DatagramSocket? = null
-        private var rtspSocket: Socket? = null
-        private var auxiliarySocket: Socket? = null
-        private var audioSocket: Socket? = null
-        private var rtspServer: MiPlayRtspServer? = null
-        private var timerJob: Job? = null
-        private var rtspJob: Job? = null
-        var mediaSubscription: MiPlaySharedMediaSubscription? = null
-            private set
-        private var mediaSenderJob: Job? = null
+        @Volatile var receiverState = "等待握手"
+        @Volatile var negotiatedEncodeType: MiPlayAudioEncodeType = MiPlayAudioEncodeType.Aac
+        @Volatile var negotiatedSampleRate: Int = PcmFrameBuffer.SAMPLE_RATE
+        @Volatile var cachedStats: MiPlayRustEngineStats? = null
 
         suspend fun start() {
             try {
-                val target = java.net.InetAddress.getByName(renderer.host)
-                reportReceiver("连接 ${renderer.host}:8899")
-                control = MiPlayControlConnection(target, ::reportReceiver, ::notifyStateChanged)
-                control.connectAndBootstrap()
-                control.preparePlayback()
+                val localBind = resolveLocalIpv4For(renderer.host)
+                val rustEngine = MiPlayRustEngine(
+                    bindAddress = localBind,
+                    advertiseV2 = true,
+                    preference = MiPlayAudioCodecPreference.AutoPreferLowLatency,
+                    initialTimeOffsetUs = playbackDelayMicroseconds.toLong(),
+                )
+                engine = rustEngine
+                rustEngine.setAacEldSupported(false)
+                rustEngine.start(0)
+                reportReceiver("连接 ${renderer.host}:$CONTROL_PORT（Rust 内核）")
+                rustEngine.connectControl(renderer.host, CONTROL_PORT)
 
-            val localAddress = control.localAddress
-            val listener = ServerSocket(0, 3, localAddress).apply { soTimeout = 10_000 }
-            reverseListener = listener
-            val timer = DatagramSocket(0, localAddress)
-            timerSocket = timer
-            timerJob = scope.launch {
-                runCatching { runTimerResponder(timer, target) }
-                    .onFailure { if (!closed.get()) markFailure("${renderer.name} UDP 时钟同步", it) }
-            }
-
-            control.sendOpen(localAddress, listener.localPort)
-            val rtspClient = accept(listener, "RTSP")
-            rtspSocket = rtspClient
-            val rtspReady = CompletableDeferred<Long>()
-            val server = MiPlayRtspServer(
-                rtspClient,
-                localAddress,
-                timer.localPort,
-                playbackDelayMicroseconds,
-                timeOffsetProvider,
-                ::reportReceiver,
-            )
-            rtspServer = server
-            rtspJob = scope.launch {
-                runCatching {
-                    server.run(
-                        onPlay = control::sendMediaInfo,
-                        onReady = { rtspReady.complete(it) },
-                    )
-                }.onFailure { throwable ->
-                    if (!closed.get()) {
-                        markFailure("${renderer.name} RTSP 控制", throwable)
-                        rtspReady.completeExceptionally(throwable)
-                    }
-                }
-            }
-
-            auxiliarySocket = accept(listener, "辅助")
-            val audioClient = accept(listener, "音频").apply { tcpNoDelay = true }
-            audioSocket = audioClient
-            audioOutput = BufferedOutputStream(audioClient.getOutputStream(), 16 * 1024)
-            listener.close()
-            reverseListener = null
-            withTimeout(10_000) { rtspReady.await() }
-            control.startRuntime(
-                scope,
-                onReceiverState = { state ->
-                    receiverState = state
-                    notifyStateChanged()
-                },
-                onFailure = { error ->
-                    if (!closed.get()) {
-                        connectionState = ReceiverConnectionState.ERROR
-                        this.error = error.message ?: error.javaClass.simpleName
-                        volumeCoordinator.setConnected(volumeKey, false)
-                        markFailure("${renderer.name} 运行期控制", error)
-                        notifyStateChanged()
-                    }
-                },
-            )
-            mediaSubscription = sharedMedia.register(channelRoute)
-            sharedSendCompletion.register(
-                mediaSubscription!!.participantId,
-                mediaSubscription!!.liveStartAccessUnitIndex,
-            )
-            mediaSenderJob = scope.launch {
-                runCatching { sendReceiverMedia(this@ReceiverConnection) }
-                    .onFailure { error ->
-                        if (!closed.get()) {
-                            markFailure("${renderer.name} AAC 媒体发送", error)
-                            close()
+                val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+                var stats = rustEngine.getStats()
+                while (System.currentTimeMillis() < deadline && !closed.get()) {
+                    stats = rustEngine.getStats()
+                    when (stats.state) {
+                        MiPlayRustEngineState.Streaming -> break
+                        MiPlayRustEngineState.Error, MiPlayRustEngineState.Stopped -> {
+                            val detail = rustEngine.lastError().ifBlank { stats.state.name }
+                            error("Rust MiPlay 握手失败：$detail")
                         }
+                        else -> delay(10)
                     }
                 }
-                receiverState = "媒体链路已就绪"
+                check(stats.state == MiPlayRustEngineState.Streaming) {
+                    "${renderer.name} 在 10 秒内未完成 Rust MiPlay RTSP 握手（当前状态：${stats.state}）"
+                }
+
+                cachedStats = stats
+                negotiatedEncodeType = stats.negotiatedEncodeType ?: MiPlayAudioEncodeType.Aac
+                negotiatedSampleRate = stats.negotiatedSampleRate.takeIf { it > 0 } ?: PcmFrameBuffer.SAMPLE_RATE
+                val negotiationSummary = rustEngine.lastNegotiation()
+                val protoLabel = if (stats.negotiatedUseV2) "V2" else "V1"
+                val codecLabel = when (negotiatedEncodeType) {
+                    MiPlayAudioEncodeType.Lpcm -> "LPCM"
+                    MiPlayAudioEncodeType.AacEld -> "AAC-ELD"
+                    else -> "AAC"
+                }
+                Log.i(LOG_TAG, "${renderer.name} negotiated $protoLabel/$codecLabel ${negotiatedSampleRate}Hz enc=${stats.mediaEncrypted} $negotiationSummary")
+
+                // Pre-warm 3 silent frames so legacy LX06 and V2 LPCM receivers flush immediately.
+                if (negotiatedEncodeType == MiPlayAudioEncodeType.Lpcm) {
+                    val silence = ByteArray(PcmFrameBuffer.MIPLAY_FRAME_BYTES)
+                    var samples = 0L
+                    repeat(PREWARM_FRAMES) {
+                        val ptsUs = samples * 1_000_000L / negotiatedSampleRate.toLong()
+                        samples += silence.size / 4L
+                        rustEngine.pushPcm16(silence, negotiatedSampleRate, ptsUs)
+                    }
+                } else {
+                    ensureAacPipeline(channelRoute)
+                }
+
+                receiverState = "$protoLabel/$codecLabel 已就绪"
                 connectionState = ReceiverConnectionState.CONNECTED
-                volumeCoordinator.setConnected(volumeKey, true, control.receiverVolume)
+                volumeCoordinator.setConnected(volumeKey, true, rustEngine.getVolume())
                 onStateChanged()
             } catch (throwable: Throwable) {
                 connectionState = ReceiverConnectionState.ERROR
                 error = throwable.message ?: throwable.javaClass.simpleName
+                receiverState = "失败：${error}"
                 volumeCoordinator.setConnected(volumeKey, false)
+                runCatching { engine?.close() }
+                engine = null
                 onStateChanged()
                 throw throwable
             }
         }
 
-        private fun accept(listener: ServerSocket, label: String): Socket = try {
-            listener.accept()
-        } catch (timeout: SocketTimeoutException) {
-            throw IllegalStateException("${renderer.name} 在 10 秒内没有建立 MiPlay $label 反向连接", timeout)
-        }
-
         private fun reportReceiver(message: String) = phaseReport("${renderer.name}：$message")
-
-        private fun notifyStateChanged() {
-            if (isControlReady && connectionState == ReceiverConnectionState.CONNECTED) {
-                control.receiverVolume?.let { volumeCoordinator.observeConfirmed(volumeKey, it) }
-            }
-            this@MiPlayCastSession.onStateChanged()
-        }
 
         override fun close() {
             connectionState = ReceiverConnectionState.DISCONNECTED
             volumeCoordinator.setConnected(volumeKey, false)
-            if (::control.isInitialized) runCatching { control.close() }
-            runCatching { reverseListener?.close() }
-            runCatching { timerSocket?.close() }
-            runCatching { rtspServer?.close() }
-            runCatching { rtspSocket?.close() }
-            runCatching { auxiliarySocket?.close() }
-            runCatching { audioSocket?.close() }
-            mediaSubscription?.let { subscription ->
-                sharedSendCompletion.unregister(subscription.participantId)
-                subscription.close()
-            }
-            mediaSubscription = null
-            mediaSenderJob?.cancel()
-            timerJob?.cancel()
-            rtspJob?.cancel()
+            val eng = engine
+            engine = null
+            runCatching { eng?.close() }
         }
     }
+
+    private data class AacRoutePipeline(
+        val buffer: PcmFrameBuffer,
+        val encoder: MiPlayAacEncoder,
+        val job: Job,
+    )
 
     private companion object {
         const val LOG_TAG = "DLNACast.MiPlay"
         const val MAX_RECEIVERS = 63
+        const val CONTROL_PORT = 8899
+        const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        const val PREWARM_FRAMES = 3
+        const val STATS_POLL_FRAMES = 25 // ~533 ms at 48 kHz / 1024 samples
     }
 }
 
@@ -595,26 +556,3 @@ private fun DlnaRenderer.matchesIdentity(other: DlnaRenderer): Boolean =
 
 private fun DlnaRenderer.volumeKey(): String =
     id.takeIf(String::isNotBlank) ?: "host:${host.trim().lowercase()}"
-
-private class TimeOffsetBarrier(
-    private val participantCount: Int,
-    private val playbackDelayMicroseconds: Int,
-    private val beforeReady: suspend () -> Unit = {},
-) {
-    private val arrivals = AtomicInteger(0)
-    private val sharedValue = CompletableDeferred<Long>()
-
-    suspend fun await(): Long {
-        val arrived = arrivals.incrementAndGet()
-        check(arrived <= participantCount) { "MiPlay TimeOffset 屏障收到重复参与者" }
-        if (arrived == participantCount) {
-            try {
-                beforeReady()
-                sharedValue.complete(monotonicMicroseconds() + playbackDelayMicroseconds)
-            } catch (error: Throwable) {
-                sharedValue.completeExceptionally(error)
-            }
-        }
-        return sharedValue.await()
-    }
-}

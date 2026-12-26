@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.Log
+import com.suitius.dlnacast.miplay.MiPlayRustCore
 import com.suitius.dlnacast.model.DlnaRenderer
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -118,19 +120,24 @@ internal data class MiPlayMdnsDevice(
     val address: InetAddress?,
 )
 
-internal fun createQuery(serviceName: String): ByteArray = ByteArrayOutputStream().use { output ->
-    output.write(ByteArray(4))
-    output.write(byteArrayOf(0, 1))
-    output.write(ByteArray(6))
-    serviceName.trimEnd('.').split('.').forEach { label ->
-        val bytes = label.toByteArray(Charsets.UTF_8)
-        require(bytes.size in 1..63)
-        output.write(bytes.size)
-        output.write(bytes)
+internal fun createQuery(serviceName: String): ByteArray {
+    if (MiPlayRustCore.isAvailable) {
+        return MiPlayRustCore.buildMdnsPtrQuery(serviceName)
     }
-    output.write(0)
-    output.write(byteArrayOf(0, 12, 0x80.toByte(), 1))
-    output.toByteArray()
+    return ByteArrayOutputStream().use { output ->
+        output.write(ByteArray(4))
+        output.write(byteArrayOf(0, 1))
+        output.write(ByteArray(6))
+        serviceName.trimEnd('.').split('.').forEach { label ->
+            val bytes = label.toByteArray(Charsets.UTF_8)
+            require(bytes.size in 1..63)
+            output.write(bytes.size)
+            output.write(bytes)
+        }
+        output.write(0)
+        output.write(byteArrayOf(0, 12, 0x80.toByte(), 1))
+        output.toByteArray()
+    }
 }
 
 internal fun parseMdns(
@@ -139,6 +146,31 @@ internal fun parseMdns(
     sourceAddress: InetAddress? = null,
 ): List<MiPlayMdnsDevice> {
     if (packet.size < 12) return emptyList()
+    if (MiPlayRustCore.isAvailable) {
+        return runCatching {
+            val json = MiPlayRustCore.parseMdnsResponseJson(packet)
+            val array = JSONArray(json)
+            val suffix = ".$serviceName"
+            val out = mutableListOf<MiPlayMdnsDevice>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val instance = obj.optString("instance")
+                val svc = obj.optString("service")
+                if (!instance.endsWith(suffix, ignoreCase = true) && !svc.equals(serviceName, ignoreCase = true)) {
+                    continue
+                }
+                val txt = obj.optJSONObject("txt")
+                val friendly = txt?.optString("name")?.takeIf { it.isNotBlank() }
+                    ?: instance.removeSuffix(suffix).takeIf { it.isNotBlank() }
+                    ?: instance
+                val ipv4 = obj.optString("ipv4").takeIf { it.isNotBlank() && it != "null" }
+                    ?.let { runCatching { InetAddress.getByName(it) }.getOrNull() }
+                    ?: sourceAddress
+                out += MiPlayMdnsDevice(instance, friendly, ipv4)
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
     return runCatching {
         var offset = 12
         val questions = readUnsignedShort(packet, 4)

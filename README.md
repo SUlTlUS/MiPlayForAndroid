@@ -50,7 +50,7 @@
 | 多音箱动态加入/退出与立体声拆分 | 🧪 | 支持会话内动态管理，真实可用数量与同步表现视网络与设备而定 |
 | DLNA 兼容模式 | 🧪 | 已实现基础投送与控制，兼容面视具体音箱而定 |
 | SystemUI 媒体面板集成（LSPosed + Root） | 🧪 | 支持开关、缓冲延迟与声道设置，重启 SystemUI 后生效 |
-| 统一 Rust 内核接入（`MiPlayCore`） | 🚧 | 已作为 `rust/` 子模块引入，逐步替换旧有实现 |
+| 统一 Rust 内核接入（`MiPlayCore`） | 🧪 | 已完成全面切换（原 Kotlin 协议实现已移除），待真机回归验证 |
 
 ### 已验证设备
 
@@ -71,8 +71,8 @@
 ### 环境要求
 
 - Android 13（API 33）或更高版本设备，与音箱处于同一局域网（关闭访客网络 / AP 隔离）
-- JDK 21、Android SDK（含构建工具）
-- （可选）Rust 工具链，用于构建与测试 `rust/` 子模块
+- JDK 21、Android SDK（含 NDK 与 CMake）
+- Rust 工具链（需安装 `aarch64-linux-android` 与 `x86_64-linux-android` 目标）
 
 ### 克隆仓库
 
@@ -85,9 +85,12 @@ git clone --recursive https://github.com/SUlTlUS/MiPlayForAndroid.git
 git submodule update --init --recursive
 ```
 
-### 运行测试与构建 APK
+### 交叉编译 Rust 内核与构建 APK
+
+先使用脚本交叉编译 `MiPlayCore`（输出 `arm64-v8a` / `x86_64` 原生库），再运行 Gradle 测试与打包：
 
 ```powershell
+.\scripts\build-rust-android.ps1
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 
